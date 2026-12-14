@@ -13,7 +13,9 @@ trap 'rm -rf -- "$tmp"' EXIT
 (cd "$(dirname "$archive")" && sha256sum -c "$name.tar.gz.sha256")
 tar -xzf "$archive" -C "$tmp"
 cd "$tmp/$name"
-cmp "$repo/LICENSE.md" LICENSE.md
+for file in "$repo"/{README.md,REFERENCE.md,LICENSE.md,assets/images/stremio_symbol.png,docs/images/*}; do
+    cmp "$file" "${file#"$repo/"}"
+done
 cmp "$repo/licenses/Stremio-Web.txt" licenses/Stremio-Web.txt
 test -s licenses/dependencies.txt
 test -s stremio-service/LICENSE-node.txt

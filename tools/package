@@ -23,7 +23,9 @@ install -m755 "$target_dir/support/stremio-service/node" "$package/stremio-servi
 install -m644 "$target_dir/support/stremio-service/"{server.js,LICENSE-node.txt} "$package/stremio-service"
 install -d "$package/licenses"
 install -m755 "$target_dir/portable/release/stremio-rune" packaging/install.sh "$package"
-install -m644 README.md TESTING.md THIRD_PARTY.md LICENSE.md packaging/org.stremio.Rune.desktop "$package"
+install -m644 README.md REFERENCE.md TESTING.md THIRD_PARTY.md LICENSE.md packaging/org.stremio.Rune.desktop "$package"
+install -Dm644 assets/images/stremio_symbol.png "$package/assets/images/stremio_symbol.png"
+install -Dm644 -t "$package/docs/images" docs/images/*.webp docs/images/rune.svg
 install -m644 assets/images/icon_512x512.png "$package/org.stremio.Rune.png"
 install -m644 assets/OFL.txt licenses/*.txt "$package/licenses"
 python3 tools/notices.py > "$package/licenses/dependencies.txt"

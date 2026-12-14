@@ -17,7 +17,8 @@ The [MIT License](LICENSE.md) covers the original code and documentation in this
 - [Stremio Icons](https://github.com/Stremio/stremio-icons) by Smart Code Ltd. supplies the SVGs. The set matches [5.18.0](https://github.com/Stremio/stremio-icons/tree/943899a356eb220da2141ab5a9057da7283d3020) where available. Additional device icons come from 5.21.0. See [licenses/Stremio-Icons.txt](licenses/Stremio-Icons.txt).
 - [Stremio Translations](https://github.com/Stremio/stremio-translations/tree/792d3a36efb7f5eaa550d4c18451f139075e8559) and its community translators provided the strings in `assets/interface.json`. The [translation tool](tools/translations.py) selects and reorganizes labels from the revision used by Stremio Web. Missing strings fall back to English.
 - [Plus Jakarta Sans](https://github.com/tokotype/PlusJakartaSans), copyright 2020 The Plus Jakarta Sans Project Authors, uses the SIL Open Font License 1.1. The license is in assets/OFL.txt in the checkout and licenses/OFL.txt in the archive.
-- The subtitle preview shows a resized still from [Big Buck Bunny](https://peach.blender.org/), © 2008 Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). See [the attribution](licenses/subtitles_preview.txt).
+- The README uses the Stremio Web symbol and the [Rune logo](https://github.com/anomalyco/rune/blob/d1bc8097ac0fc9231a1e20c6ba032f9107046232/site/public/favicon.svg). Cinemeta supplied the catalog artwork and *Arcane* episode images in the screenshots. The artwork belongs to its respective owners.
+- The player screenshot and subtitle preview show frames from [Big Buck Bunny](https://peach.blender.org/), © 2008 Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). See [the subtitle preview attribution](licenses/subtitles_preview.txt).
 
 ## Streaming companion
 

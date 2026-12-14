@@ -1,0 +1,120 @@
+# Linux reference
+
+## Requirements
+
+Stremio Rune runs on Wayland and X11. The bundled streaming service targets x86-64 Linux.
+
+| Component | Requirements |
+| --- | --- |
+| Build | Git, Rust 1.99 or later, Cargo, C and C++ compilers, CMake, pkg-config, and development files for libudev, GBM, and libmpv (client API 2.3 or later) |
+| Desktop | A graphics driver, EGL, GBM, libudev, libmpv, and AWS-LC |
+| Runtime download | curl, GNU tar, xz, and sha256sum |
+| Stremio Service | Node.js, `ffmpeg`, `ffprobe`, and `ps` |
+
+On CachyOS, the desktop and service packages include `mpv`, `mesa`, `libglvnd`, `systemd-libs`, `libcrypto-awslc`, `ffmpeg`, and `procps-ng`. The preparation script supplies Node.js.
+
+## Linux archive
+
+`tools/package` builds the archive and its SHA-256 checksum in `target/dist`. The executable expects the bundled `stremio-service` folder beside it.
+
+The optional `./install.sh` command adds a desktop launcher without changing default file or link handlers. It installs these files for the current user.
+
+| Item | Location |
+| --- | --- |
+| Client | `~/.local/bin/stremio-rune` |
+| Service | `~/.local/lib/stremio-rune/stremio-service/` |
+| Launcher | `$XDG_DATA_HOME/applications/org.stremio.Rune.desktop` |
+| Icon | `$XDG_DATA_HOME/icons/hicolor/512x512/apps/org.stremio.Rune.png` |
+
+`$XDG_DATA_HOME` defaults to `~/.local/share`. Removing the installed files leaves downloaded videos, local data, and any saved login in place.
+
+## Account and profiles
+
+The desktop keyring stores the signed-in profile and pending add-on edits. Rune supports GNOME Keyring and KDE Wallet with Secret Service enabled. If the keyring was locked at startup, **Retry** checks it again.
+
+Email sign-in runs in the app. Facebook and Apple sign-in use the browser. The guest account menu under **⋮** also offers **Continue in browser** and **Log in with a QR code**.
+
+In **Settings → Manage profiles**, eligible primary accounts can change add-ons and catalog order for other profiles. **Import account** copies another account’s library and add-ons into a new or unlocked profile.
+
+| Launch option | Behavior |
+| --- | --- |
+| `--temporary` | Opens a separate guest store. A clean exit removes it. Signing in still allows account changes. |
+| `--verify-account` | Creates a real session through Stremio’s website. Checks the profile, library, and add-on order without editing the account or contacting add-ons. Discards the local session afterward. |
+
+## Add-on sync
+
+Returning to the window refreshes account details, add-ons, the library, and notifications. A profile switch or PIN unlock starts a fresh add-on read. A failed read pauses edits.
+
+| Option in **Addons** | Effect |
+| --- | --- |
+| **Retry** | Fetches the list again without sending edits. |
+| **Resolve → Save changes to this profile** | Reads the current list and saves pending edits that still apply, in order. |
+| **Resolve → Discard local edits** | Restores the server list for this profile. |
+
+Newer, changed, or protected server copies take priority over edits with a saved version. Early builds saved only a URL for removals. Those removals can affect an updated copy.
+
+Recovery applies to one profile at a time, even after an interrupted change to all profiles. Logout discards pending edits for every profile on this device. Stremio replaces the entire list for a single-profile save, so simultaneous edits on different devices can conflict.
+
+**Share** copies the full configured link. Anyone with that link may gain access to the provider account.
+
+## Playback controls
+
+| Key | Action |
+| --- | --- |
+| **Space** | Play or pause. Holding the key plays at twice the normal speed. |
+| **Left**, **Right** | Seek backward or forward. |
+| **Up**, **Down** | Raise or lower the volume. |
+| **S** | Select subtitles. |
+| **A** | Select an audio track. |
+| **R** | Change playback speed. |
+| **I** | Show the queue or episodes. |
+| **Shift+N**, **Shift+P** | Play the next video or the previous local file. |
+| **Shift+I** | Show playback information. |
+| **F5** | Reload the current stream. |
+| **Ctrl+/** | Show keyboard shortcuts. |
+| **Ctrl+Q** | Quit, even when the window closes to the tray. |
+
+Dropping several videos into the window creates a queue. The player accepts matching subtitle files such as `Episode.en.srt` alongside the video or during playback. It skips adjacent files unless you select them.
+
+**Reload stream** becomes available four seconds into a stalled seek. For seekable videos with a known duration, it keeps the requested position, pause state, and mute setting. **Retry** reopens the same playlist entry.
+
+## Video and HDR
+
+**Settings → Playback and app → Video renderer** defaults to **Automatic (GPU)**. Renderer changes apply to the next video. **Hardware decoding** enables NVDEC on supported NVIDIA systems. The GPU can still render video that the CPU decodes.
+
+| Playback information | Meaning |
+| --- | --- |
+| **OpenGL → Vulkan · DMA-BUF** | The player shares video frames with Rune on the GPU. |
+| **OpenGL · frame copy** | The GPU renders each frame and copies it to system memory. |
+| **HDR · scRGB** | The Wayland compositor accepts linear HDR frames. |
+| **SDR** | The player maps HDR10 and HLG highlights to SDR. |
+
+HDR requires Wayland color management. At startup all active displays must report HDR and a usable peak brightness. Rune uses the lowest reported peak. X11 and mixed HDR and SDR desktops use SDR.
+
+Dolby Vision conversion requires Vulkan and FFmpeg’s libplacebo filter. Tests cover Profile 5. If **DV conversion** reads **Unavailable**, colors can be wrong. HDR10+ uses the base HDR10 image. Rune does not pass dynamic metadata to the display.
+
+## Streaming and downloads
+
+Local files and ordinary HTTP streams play directly. Web-only players open in the browser. **Open on YouTube** opens the watch page if Stremio Service cannot play a trailer.
+
+By default Rune checks `127.0.0.1:11470` before starting its bundled service on demand. **Settings → Streaming** selects another server. Torrents can upload data to peers during playback or download.
+
+**Downloads** depends on account permissions. Direct downloads use the `Stremio` folder in the desktop Downloads directory. Resume requires the same final URL, strong entity tag, and file size. A mismatch restarts the transfer. Private headers require a fresh **Download** action after restart.
+
+**Cast** uses the local network. The connection uses TLS but does not verify the receiver’s identity. A receiver needs access to the stream or a running client to relay it.
+
+## Desktop preferences
+
+**Custom mpv config** imports supported options from a local `mpv.conf` file up to 128 KiB. The built-in player skips scripts. **Use my config and scripts in external mpv** gives external mpv scripts access to the media URL.
+
+**Show watching activity on Discord** shares catalog titles and playback progress with the Discord desktop app. It excludes local files and direct links. The setting defaults to off and accepts a public Discord application ID.
+
+## Local data and history
+
+The desktop keyring stores the session under `org.stremio-rune.desktop.profile`. If the keyring goes offline during logout, Rune blocks the previous session and retries removal on restart.
+
+Files in `$XDG_DATA_HOME/stremio-rune` can contain private media and add-on URLs in plain text. Downloads remain accessible to the same Linux user across profiles.
+
+For recent titles with a known duration, Rune saves progress locally about every 15 seconds and after a paused seek. Stremio compares changes in whole seconds. A seek in the same second as an account save can stay local until playback resumes.
+
+Closing a video before its duration arrives preserves the position. Resuming can require a seekable stream for the same episode.
