@@ -463,6 +463,7 @@ pub struct Player {
 }
 
 struct Inner {
+    shared_output: bool,
     mpv: Arc<Mpv>,
     shared: Arc<Shared>,
     events: JoinHandle<()>,
@@ -510,6 +511,7 @@ impl Player {
                 .map_err(|e| Error::Init(format!("option ao: {e}")))?;
         }
         let want_gpu = !matches!(output, VideoOutput::Software);
+        let shared_output = matches!(output, VideoOutput::Shared { .. });
         if decoder.hardware_decoding {
             mpv.set_option(
                 "hwdec",
@@ -594,6 +596,7 @@ impl Player {
         };
         Ok(Self {
             inner: Some(Inner {
+                shared_output: shared_output && !software,
                 mpv,
                 shared,
                 events,
@@ -854,6 +857,16 @@ impl Player {
     /// current picture, even when paused. The next draw queries the new device.
     pub fn refresh_output(&self) {
         self.shared().render.recreate_imports();
+    }
+
+    /// Update a shared GPU output after a display mode change, without
+    /// reopening the video. None selects SDR. The peak is in cd/m².
+    pub fn set_hdr_peak(&self, peak: Option<u16>) {
+        if self.inner.as_ref().is_some_and(|i| i.shared_output) {
+            let peak = peak.filter(|p| (204..=10_000).contains(p));
+            self.shared().render.request_target(display::Target(peak));
+            self.mpv().wakeup();
+        }
     }
 
     /// The newest rendered frame, if any. Compare [`VideoFrame::serial`] to

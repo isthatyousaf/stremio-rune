@@ -356,6 +356,63 @@ fn paused_seek_under_backpressure() {
 
 #[test]
 #[ignore = "requires hardware EGL, Vulkan DMA-BUF and FFmpeg with libx265"]
+fn change_desktop_hdr_while_paused() {
+    let mut window = Window::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = clip(dir.path(), "pq");
+    let (mut display, desktop) = Display::simulated_changes();
+    display.begin_frame(rune::compose::DeviceKey::next(), true, None);
+    let (player, rx) = test_player(shared(VideoMode::Auto, &window.surface, &display));
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        player
+            .open(
+                path.to_str().unwrap(),
+                &OpenOptions {
+                    paused: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let wait = |renderer, previous| {
+            let until = Instant::now() + Duration::from_secs(4);
+            loop {
+                let s = player.state();
+                assert_eq!(s.error, None);
+                if s.paused
+                    && s.position.is_some()
+                    && s.renderer == renderer
+                    && s.rendered_frames > previous
+                {
+                    return s;
+                }
+                rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|_| panic!("expected {renderer:?}, got {:?}", s.renderer));
+            }
+        };
+        let initial = wait(Renderer::DmaBuf, 0);
+        let mut frames = initial.rendered_frames;
+        for peak in [Some(417), Some(600), None, Some(420)] {
+            desktop.send(peak).unwrap();
+            assert!(display.poll(Some(&player)));
+            let s = wait(peak.map_or(Renderer::DmaBuf, Renderer::Hdr), frames);
+            assert_eq!(s.position, initial.position);
+            frames = s.rendered_frames;
+            let levels = window.sample();
+            eprintln!("desktop peak {peak:?}, measured cd/m²: {levels:?}");
+            if let Some(peak) = peak {
+                assert!((levels[2] - 100.).abs() < 6.);
+                assert!((levels[4] - f32::from(peak)).abs() < 15.);
+            } else {
+                assert!(levels[4] <= 81. && levels[4] > levels[3]);
+            }
+        }
+    }));
+    player.shutdown();
+    checked.unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+#[test]
+#[ignore = "requires hardware EGL, Vulkan DMA-BUF and FFmpeg with libx265"]
 fn extended_linear_video() {
     let mut window = Window::new();
     let dir = tempfile::tempdir().unwrap();

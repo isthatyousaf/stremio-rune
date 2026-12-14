@@ -41,6 +41,13 @@ impl Mpv {
         check(unsafe { ffi::mpv_set_option_string(self.0, name.as_ptr(), value.as_ptr()) })
     }
 
+    /// Synchronous on the event thread, before publishing the new video target.
+    pub fn set_color_option(&self, name: &str, value: &str) -> Result<(), Error> {
+        let (name, value) = (cstring(name)?, cstring(value)?);
+        // SAFETY: initialized handle and NUL-terminated strings live through the call.
+        check(unsafe { ffi::mpv_set_property_string(self.0, name.as_ptr(), value.as_ptr()) })
+    }
+
     pub fn initialize(&self) -> Result<(), Error> {
         // SAFETY: valid handle; called once.
         check(unsafe { ffi::mpv_initialize(self.0) }).map_err(|e| Error::Init(e.to_string()))

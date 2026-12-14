@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::mpv::{Mpv, error_string};
-use crate::{Error, Renderer, Shared, VideoOutput, ffi, gpu::Gpu};
+use crate::{Error, Renderer, Shared, VideoOutput, display::Target, ffi, gpu::Gpu};
 
 /// One decoded and scaled video frame.
 ///
@@ -52,6 +52,8 @@ pub(crate) enum ImportChange {
 }
 
 struct Signal {
+    requested: Option<Target>,
+    prepared: Option<Target>,
     import: Option<ImportChange>,
     waiting_for_buffer: bool,
     update: bool,
@@ -69,6 +71,8 @@ impl RenderShared {
     pub fn new(max: (u32, u32)) -> Self {
         Self {
             signal: Mutex::new(Signal {
+                requested: None,
+                prepared: None,
                 import: None,
                 waiting_for_buffer: false,
                 update: false,
@@ -116,6 +120,28 @@ impl RenderShared {
 
     pub fn current(&self, generation: u64) -> bool {
         self.generation.load(Ordering::SeqCst) == generation
+    }
+
+    pub fn request_target(&self, target: Target) {
+        let mut s = lock(&self.signal);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        s.prepared = None;
+        s.requested = Some(target);
+    }
+
+    pub fn requested_target(&self) -> Option<Target> {
+        lock(&self.signal).requested
+    }
+
+    pub fn target_ready(&self, requested: Target, prepared: Target) {
+        self.poke(|s| {
+            if s.requested == Some(requested) {
+                s.requested = None;
+                s.prepared = Some(prepared);
+                s.waiting_for_buffer = false;
+                s.redraw = true;
+            }
+        });
     }
 
     pub fn recreate_imports(&self) {
@@ -175,7 +201,7 @@ pub(crate) struct RenderContext {
     // Kept alive until after `mpv_render_context_free`: the update callback
     // dereferences `shared`, and the context must be freed before the core.
     shared: Arc<Shared>,
-    _mpv: Arc<Mpv>,
+    mpv: Arc<Mpv>,
 }
 
 impl RenderContext {
@@ -212,7 +238,7 @@ impl RenderContext {
             ctx,
             gpu,
             shared,
-            _mpv: mpv,
+            mpv,
         };
         // SAFETY: `this.shared` outlives the context (freed first in Drop).
         unsafe {
@@ -341,7 +367,7 @@ pub(crate) fn run(mut ctx: RenderContext) {
     let mut spare = Vec::new();
     let mut serial = 0;
     loop {
-        let (update, redraw, video, max, imports, generation) = {
+        let (update, redraw, video, max, imports, target, mut pending, generation) = {
             let mut s = lock(&render.signal);
             while !(s.update || s.redraw || s.shutdown) {
                 s = render.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
@@ -355,6 +381,8 @@ pub(crate) fn run(mut ctx: RenderContext) {
                 s.video,
                 s.max,
                 s.import.take(),
+                s.prepared.take(),
+                s.requested.is_some(),
                 render.generation.load(Ordering::SeqCst),
             );
             (s.update, s.redraw) = (false, false);
@@ -363,7 +391,28 @@ pub(crate) fn run(mut ctx: RenderContext) {
         if let (Some(change), Some(gpu)) = (imports, &mut ctx.gpu) {
             gpu.reconfigure(change);
         }
+        if let (Some(target), Some(gpu)) = (target, &mut ctx.gpu)
+            && !gpu.change_target(target)
+        {
+            // The driver could not create a linear framebuffer. Revert mpv
+            // before presenting to an eight-bit buffer. Preserve newer requests.
+            let mut s = lock(&render.signal);
+            if s.requested.is_none() && s.prepared.is_none() {
+                s.requested = Some(Target(None));
+            }
+            drop(s);
+            ctx.mpv.wakeup();
+            pending = true;
+        }
         let new_frame = update && ctx.update() & ffi::RENDER_UPDATE_FRAME != 0;
+        // A partial set of mpv color changes must never reach the old
+        // presentation format. Keep servicing mpv without waiting for it.
+        if pending {
+            if new_frame {
+                crate::gpu::skip_frame(ctx.ctx);
+            }
+            continue;
+        }
         let Some((width, height)) = video.and_then(|v| fit(v, max)) else {
             continue;
         };
@@ -438,6 +487,23 @@ pub(crate) fn run(mut ctx: RenderContext) {
 #[cfg(test)]
 mod tests {
     use super::fit;
+
+    #[test]
+    fn a_late_color_change_does_not_replace_a_newer_request() {
+        use super::{RenderShared, Target, lock};
+        let render = RenderShared::new((320, 180));
+        let hdr = Target(Some(417));
+        let sdr = Target(None);
+        render.request_target(hdr);
+        render.request_target(sdr);
+        render.target_ready(hdr, hdr);
+        assert!(render.requested_target() == Some(sdr));
+        assert!(lock(&render.signal).prepared.is_none());
+        render.target_ready(sdr, sdr);
+        assert!(lock(&render.signal).prepared == Some(sdr));
+        render.request_target(hdr);
+        assert!(lock(&render.signal).prepared.is_none());
+    }
 
     #[test]
     fn fit_preserves_aspect_and_never_upscales() {

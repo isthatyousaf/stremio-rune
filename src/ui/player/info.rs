@@ -67,7 +67,16 @@ impl Ui<'_> {
         if let Renderer::Hdr(peak) = s.renderer {
             values.push(("Output", format!("HDR · scRGB · {peak} nits")));
         } else if range != "SDR" {
-            values.push(("Output", "SDR".into()));
+            let reason = if p.video_mode != crate::device::VideoMode::Auto {
+                "renderer setting"
+            } else if self.s.display.peak().is_none() {
+                "no HDR display signal"
+            } else if !self.s.display.linear() {
+                "window format"
+            } else {
+                "GPU fallback"
+            };
+            values.push(("Output", format!("SDR · {reason}")));
         }
         if s.color_matrix.as_deref() == Some("dolbyvision") {
             let label = match (s.output_matrix.as_deref(), s.output_transfer.as_deref()) {

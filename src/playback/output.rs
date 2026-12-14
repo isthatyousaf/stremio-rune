@@ -38,7 +38,7 @@ fn shared(
     VideoOutput::Shared {
         peak_nits,
         target: Box::new(move || {
-            if peak_nits.is_some() && !window.linear() {
+            if mode == VideoMode::Auto && window.peak().is_some() && !window.linear() {
                 return None;
             }
             Some(rune_playback::ImportTarget {

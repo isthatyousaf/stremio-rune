@@ -69,6 +69,7 @@ struct Reload {
 
 pub(crate) struct Playing {
     pub player: Player,
+    pub video_mode: crate::device::VideoMode,
     pub cast: Casting,
     pub state: PlaybackState,
     pub title: String,
@@ -791,6 +792,7 @@ impl State {
         apply_subtitles(&player, &settings, &state);
         let scale = state.video_scale.unwrap_or(VideoScale::Contain);
         self.playing = Some(Playing {
+            video_mode: self.device.video_mode,
             cast: Default::default(),
             state: player.state(),
             player,
@@ -967,6 +969,12 @@ impl State {
     }
 
     pub(crate) fn poll_player(&mut self, tx: &mut Tx) -> bool {
+        let automatic = self
+            .playing
+            .as_ref()
+            .filter(|p| p.video_mode == crate::device::VideoMode::Auto)
+            .map(|p| &p.player);
+        self.display.poll(automatic);
         let Some(p) = &mut self.playing else {
             if self.awake {
                 tx.set_keep_awake(false);

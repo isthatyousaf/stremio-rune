@@ -36,6 +36,9 @@ let state = player.state(); // position, duration, buffering, eof, tracks, error
   windows. It exports FP16 linear BT.2020 with 80 nits at 1.0. The consumer
   must convert the primaries to extended sRGB for scRGB presentation. Failed
   HDR imports produce SDR pixels. Leave the peak unset on SDR desktops.
+  When the desktop changes mode, call `Player::set_hdr_peak(Some(nits))`
+  for HDR or `Player::set_hdr_peak(None)` for SDR. The player updates the
+  color conversion and shared buffers without reopening the video.
 - The GPU path tone maps PQ and HLG itself. The software path uses FFmpeg
   zscale and tonemap or, with both `hardware_decoding` and
   `gpu_video_processing`, tries the Vulkan libplacebo filter first.

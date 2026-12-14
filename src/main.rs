@@ -384,11 +384,13 @@ fn main() -> anyhow::Result<()> {
         on_key: Some(State::key),
         ..AppSpec::without_init(title, (1440., 900.), ui::view)
     };
-    let display = display::Display::detect();
     let mut app = App::new(spec);
+    let handle = app.handle();
+    let wake: rune::Waker = std::sync::Arc::new(move || handle.wake());
+    let display = display::Display::detect(wake.clone());
     if !rune::is_headless() {
         app = app
-            .wide_color(display.peak().is_some())
+            .wide_color(display.wide_color())
             .compositor(display.clone());
     }
     let app = app
@@ -427,12 +429,7 @@ fn main() -> anyhow::Result<()> {
         let tray = (!ephemeral)
             .then(|| tray::DesktopTray::attach(handle.clone()))
             .flatten();
-        let mut s = State::with_display(
-            engine,
-            std::sync::Arc::new(move || handle.wake()),
-            ephemeral,
-            display,
-        );
+        let mut s = State::with_display(engine, wake, ephemeral, display);
         s.tray = tray;
         s.sync_tray();
         s

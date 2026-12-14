@@ -87,11 +87,11 @@ Dropping several videos into the window creates a queue. The player accepts matc
 | **OpenGL → Vulkan · DMA-BUF** | The player shares video frames with Rune on the GPU. |
 | **OpenGL · frame copy** | The GPU renders each frame and copies it to system memory. |
 | **HDR · scRGB** | The Wayland compositor accepts linear HDR frames. |
-| **SDR** | The player maps HDR10 and HLG highlights to SDR. |
+| **SDR** | The player maps HDR highlights to SDR. The reason appears next to **SDR**. |
 
-HDR requires Wayland color management. At startup all active displays must report HDR and a usable peak brightness. Rune uses the lowest reported peak. X11 and mixed HDR and SDR desktops use SDR.
+HDR requires Wayland color management and a window that accepts linear HDR frames. In **Automatic (GPU)**, Rune follows desktop HDR changes even while paused. All active displays must report HDR and a usable peak brightness. Rune uses the lowest reported peak. X11 and mixed HDR and SDR desktops use SDR.
 
-Dolby Vision conversion requires Vulkan and FFmpeg’s libplacebo filter. Tests cover Profile 5. If **DV conversion** reads **Unavailable**, colors can be wrong. HDR10+ uses the base HDR10 image. Rune does not pass dynamic metadata to the display.
+**DV conversion** describes the intermediate video format. **Output** shows what Rune sends to the desktop. Dolby Vision conversion requires Vulkan and FFmpeg’s libplacebo filter. Tests cover Profile 5. If **DV conversion** reads **Unavailable**, colors can be wrong. HDR10+ uses the base HDR10 image. Rune does not pass dynamic metadata to the display.
 
 ## Streaming and downloads
 

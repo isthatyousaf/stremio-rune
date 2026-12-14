@@ -163,6 +163,10 @@ pub(crate) fn run(mpv: &Mpv, shared: &Shared, map_in_filter: bool) {
         if shared.closed.load(Ordering::SeqCst) || event.event_id == ffi::EVENT_SHUTDOWN {
             return;
         }
+        if let Some(requested) = shared.render.requested_target() {
+            let prepared = crate::display::change(mpv, requested);
+            shared.render.target_ready(requested, prepared);
+        }
         // SAFETY: `event` was just returned by mpv_wait_event.
         if unsafe { handle(mpv, shared, &mut video, event) } {
             shared.notify();

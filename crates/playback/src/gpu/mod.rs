@@ -334,6 +334,19 @@ impl Gpu {
         };
     }
 
+    pub fn change_target(&mut self, target: crate::display::Target) -> bool {
+        let VideoOutput::Shared { peak_nits, .. } = &mut self.output else {
+            return target.0.is_none();
+        };
+        if let Some(old) = self.hdr.take() {
+            old.release(&self.context.gl);
+        }
+        self.hdr = target.0.and_then(|peak| hdr::Hdr::new(&self.context, peak));
+        *peak_nits = self.hdr.as_ref().map(|hdr| hdr.peak);
+        self.reconfigure(ImportChange::Recreate);
+        self.output.hdr_peak() == target.0
+    }
+
     fn free_target(&self) -> Option<usize> {
         self.pool
             .iter()
@@ -491,7 +504,7 @@ impl Gpu {
     }
 }
 
-fn skip_frame(ctx: *mut ffi::mpv_render_context) {
+pub(crate) fn skip_frame(ctx: *mut ffi::mpv_render_context) {
     let mut skip = 1i32;
     let mut params = [
         param(ffi::RENDER_PARAM_SKIP_RENDERING, (&raw mut skip).cast()),
