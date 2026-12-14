@@ -1,0 +1,27 @@
+[package]
+name = "rune-playback"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "In-window libmpv playback with GPU surfaces and a software fallback for Rune"
+publish = false
+license = "MIT"
+links = "mpv"
+
+[dependencies]
+gbm = { version = "0.18.0", default-features = false }
+glow = "0.17"
+khronos-egl = { version = "6", features = ["dynamic"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+pkg-config = "0.3"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

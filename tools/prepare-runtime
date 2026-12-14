@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Prepare the pinned Linux x86-64 runtime next to an extracted build.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=${1:-target/release}
+cache=${2:-target/support}
+[[ $(uname -m) == x86_64 ]] || { echo 'This runtime is for x86-64 Linux.' >&2; exit 1; }
+tools/prepare-service "$dest"
+mkdir -p "$cache"
+work=$(mktemp -d "$cache/build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+version=v24.24.0
+name=node-$version-linux-x64
+tarball="$cache/$name.tar.xz"
+archive_hash=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+binary_hash=$(sed -n 's/^const NODE_CHECKSUM: .*"\([0-9a-f]*\)";$/\1/p' src/engine/server.rs)
+test "${#binary_hash}" -eq 64
+verify_hash() { printf '%s  %s\n' "$1" "$2" | sha256sum -c --status; }
+if ! test -s "$tarball" || ! verify_hash "$archive_hash" "$tarball"; then
+    curl --fail --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 150 \
+        "https://nodejs.org/dist/$version/$name.tar.xz" -o "$work/runtime.tar.xz"
+    verify_hash "$archive_hash" "$work/runtime.tar.xz" || { echo 'Node.js archive checksum mismatch' >&2; exit 1; }
+    mv "$work/runtime.tar.xz" "$tarball"
+fi
+tar -C "$work" -xJf "$tarball" "$name/bin/node" "$name/LICENSE"
+verify_hash "$binary_hash" "$work/$name/bin/node" || { echo 'Node.js binary checksum mismatch' >&2; exit 1; }
+install -m755 "$work/$name/bin/node" "$dest/stremio-service/node"
+install -m644 "$work/$name/LICENSE" "$dest/stremio-service/LICENSE-node.txt"
+printf 'Verified %s/stremio-service/node (%s)\n' "$dest" "$version"

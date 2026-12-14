@@ -1,0 +1,78 @@
+[package]
+name = "stremio-rune"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Native Stremio desktop client for Linux built with Rune"
+publish = false
+license = "MIT"
+repository = "https://github.com/isthatyousaf/stremio-rune"
+
+[workspace]
+members = ["crates/cast", "crates/playback"]
+resolver = "3"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+data-encoding = "2.9"
+dirs = "6"
+flate2 = "1"
+futures = "0.3"
+getrandom = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+include_dir = "0.7"
+isolang = { version = "2.4", default-features = false }
+lru = "0.16"
+open = "5"
+percent-encoding = "2"
+qrcode = { version = "0.14", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "gzip", "brotli", "deflate", "stream"] }
+resvg = { version = "0.50", default-features = false }
+rune-playback = { path = "crates/playback" }
+rune-cast = { path = "crates/cast" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", default-features = false, features = ["accessibility", "native-file-dialog", "png", "svg", "jpeg", "webp", "gif", "media", "x11", "wayland-csd-frame", "wayland-csd-title", "tooling"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+stremio-core = { git = "https://github.com/Stremio/stremio-core", rev = "d3bb18ea5808e15cd8abf397817c5f32d31ef3f1", features = ["env-future-send", "derive"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "fs", "macros", "net", "io-util"] }
+rustix = { version = "1", features = ["process"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tower-service = "0.3"
+url = "2"
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+gilrs = "0.11"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+
+[dev-dependencies]
+half = "2.7"
+
+# Use the renderer and Wayland fixes from the same Rune revision as OpenCode.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+strip = "debuginfo"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.dev.package.rune-playback]
+opt-level = 2

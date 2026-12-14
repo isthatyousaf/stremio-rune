@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Stremio Rune
+Comment=Watch movies, series, and live TV with Stremio addons
+Exec=stremio-rune %U
+Icon=org.stremio.Rune
+Terminal=false
+StartupNotify=true
+StartupWMClass=org.stremio.Rune
+Categories=AudioVideo;Video;Player;
+Keywords=Stremio;Rune;Media;Streaming;Movies;Series;Television;
+MimeType=x-scheme-handler/stremio;x-scheme-handler/magnet;application/x-bittorrent;video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mp2t;video/mpeg;

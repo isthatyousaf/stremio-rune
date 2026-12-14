@@ -1,0 +1,3 @@
+# Standalone builds; inside the workspace the root target/ and Cargo.lock apply.
+/target
+/Cargo.lock

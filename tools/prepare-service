@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Place a verified, unmodified Stremio Service distribution next to the client.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest="${1:-target/debug}/stremio-service"
+mkdir -p "$dest"
+source_url=$(sed -n 's/^const SOURCE: .*"\(https:[^"]*\)";$/\1/p' src/engine/server.rs)
+digest=$(sed -n 's/^const CHECKSUM: .*"\([0-9a-f]*\)";$/\1/p' src/engine/server.rs)
+test "${#digest}" -eq 64
+check() { printf '%s  %s\n' "$digest" "$1" | sha256sum -c --status; }
+if test -f "$dest/server.js" && check "$dest/server.js"; then
+    printf 'Verified %s/server.js\n' "$dest"
+    exit 0
+fi
+file=$(mktemp "$dest/download.XXXXXXXX")
+trap 'rm -f -- "$file"' EXIT
+curl --fail --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 90 "$source_url" -o "$file"
+check "$file" || { echo 'Stremio Service checksum mismatch' >&2; exit 1; }
+mv "$file" "$dest/server.js"
+printf 'Verified %s/server.js\n' "$dest"

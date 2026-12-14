@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Produce a local Linux archive. No files are installed or published.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+test -n "$version"
+target_dir=${CARGO_TARGET_DIR:-target}
+name="stremio-rune-$version-cachyos-$(uname -m)"
+dist="$target_dir/dist"
+mkdir -p "$dist"
+staging=$(mktemp -d "$dist/staging.XXXXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+package="$staging/$name"
+# Keep the local machine's Rust tuning flags out of the portable archive.
+(
+    unset CARGO_ENCODED_RUSTFLAGS
+    export CARGO_TARGET_DIR="$target_dir/portable" RUSTFLAGS="-C target-cpu=x86-64"
+    cargo build --locked --release --bin stremio-rune
+)
+tools/prepare-runtime "$target_dir/support" "$target_dir/support"
+install -d "$package/stremio-service"
+install -m755 "$target_dir/support/stremio-service/node" "$package/stremio-service"
+install -m644 "$target_dir/support/stremio-service/"{server.js,LICENSE-node.txt} "$package/stremio-service"
+install -d "$package/licenses"
+install -m755 "$target_dir/portable/release/stremio-rune" packaging/install.sh "$package"
+install -m644 README.md TESTING.md THIRD_PARTY.md LICENSE.md packaging/org.stremio.Rune.desktop "$package"
+install -m644 assets/images/icon_512x512.png "$package/org.stremio.Rune.png"
+install -m644 assets/OFL.txt licenses/*.txt "$package/licenses"
+python3 tools/notices.py > "$package/licenses/dependencies.txt"
+if command -v strip >/dev/null; then
+    strip --strip-unneeded "$package/stremio-rune"
+fi
+if command -v desktop-file-validate >/dev/null; then
+    desktop-file-validate "$package/org.stremio.Rune.desktop"
+fi
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" -C "$staging" -cf - "$name" |
+    gzip -n > "$staging/$name.tar.gz"
+mv "$staging/$name.tar.gz" "$dist/$name.tar.gz"
+(cd "$dist" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+printf '%s\n' "$dist/$name.tar.gz"

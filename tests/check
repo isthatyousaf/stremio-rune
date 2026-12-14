@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Run against the built Linux client. The default group needs no window server.
+set -euo pipefail
+cd "$(dirname -- "$0")/.."
+export PYTHONDONTWRITEBYTECODE=1
+python=${PYTHON:-python3}
+target_dir=${CARGO_TARGET_DIR:-target}
+app=${APP:-$target_dir/debug/stremio-rune}
+if [[ $# == 0 ]]; then set -- rust app; fi
+if [[ $1 == all ]]; then set -- rust app x11 wayland keyring service; fi
+for suite in "$@"; do
+    case "$suite" in
+        rust)
+            cargo fmt --all --check
+            cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+            cargo test --locked --workspace
+            cargo test --locked --bin stremio-rune -- --ignored --exact engine::check::tests::read_only_login_with_synthetic_account
+            cargo doc --locked --workspace --no-deps
+            cargo build --locked --bin stremio-rune
+            ;;
+        app)
+            for test in layout settings addons desktop player live cast; do
+                "$python" "tests/$test.py" "$app"
+            done
+            ;;
+        streams)
+            timeout 360s cargo test --locked -p rune-playback --test public -- --ignored --nocapture --test-threads=1
+            ;;
+        public)
+            "$python" tests/public.py "$app"
+            ;;
+        x11)
+            for test in linux_window window_policy recovery media_controls window_resume; do
+                "$python" "tests/$test.py" "$app"
+            done
+            ;;
+        wayland)
+            tests/wayland.sh "$app"
+            ;;
+        tray)
+            RUNE_TEST_TRAY=1 tests/wayland.sh "$app"
+            ;;
+        keyring)
+            tests/keyring.sh
+            ;;
+        gpu)
+            cargo test --locked -p rune-playback --test gpu -- --ignored gpu_ --test-threads=1
+            __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null \
+                cargo test --locked -p rune-playback --test gpu -- --ignored --exact no_egl_still_plays
+            cargo test --locked -p rune-playback --test hdr -- --ignored --exact opengl_highlights_and_return_to_sdr --nocapture
+            cargo test --locked --bin stremio-rune -- --ignored playback::output::test:: --test-threads=1 --nocapture
+            ;;
+        hdr)
+            cargo test --locked -p rune-playback --test hdr -- --ignored --exact hdr_highlights_and_return_to_sdr --nocapture
+            VK_DRIVER_FILES=/dev/null VK_ICD_FILENAMES=/dev/null \
+                cargo test --locked -p rune-playback --test hdr -- --ignored --exact hdr_highlights_and_return_to_sdr --nocapture
+            VK_DRIVER_FILES=/dev/null VK_ICD_FILENAMES=/dev/null __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null \
+                cargo test --locked -p rune-playback --test hdr -- --ignored --exact software_highlights_without_vulkan --nocapture
+            ;;
+        torrent)
+            unshare --user --map-root-user --net -- bash -c 'ip link set lo up && /usr/bin/python3 -B tests/torrent.py "$1" --download-test' _ "$app"
+            ;;
+        service)
+            "$python" tests/service.py "$app"
+            cargo test --locked --bin stremio-rune download_through_the_packaged_stremio_service -- --ignored
+            ;;
+        *)
+            printf 'Usage: tests/check [rust app public streams x11 wayland keyring service torrent tray gpu hdr | all]\n' >&2
+            exit 2
+            ;;
+    esac
+done
