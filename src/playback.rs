@@ -10,7 +10,9 @@ pub(crate) use subtitles::{Line, language_code};
 
 use data_encoding::{BASE32_NOPAD, HEXLOWER_PERMISSIVE};
 use rune::{Key, KeyEvent, LogicalKey, Pixels, Tx, WindowEvent};
-use rune_playback::{OpenOptions, PlaybackState, Player, PlayerConfig, Rgba, SubtitleStyle};
+use rune_playback::{
+    ErrorKind, OpenOptions, PlaybackState, Player, PlayerConfig, Rgba, SubtitleStyle,
+};
 use stremio_core::{
     models::player::Selected,
     runtime::msg::{Action, ActionPlayer, ActionStreamingServer},
@@ -28,7 +30,8 @@ use url::Url;
 use crate::casting::{Casting, Control, Panel};
 use crate::{
     Page, State,
-    engine::{Engine, Field},
+    engine::{Engine, Field, IO},
+    relay::Relay,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,6 +106,7 @@ pub(crate) struct Playing {
     ended: bool,
     seeking_to: Option<(f64, Instant)>,
     captions: subtitles::Captions,
+    relay: Option<Relay>,
 }
 
 struct SpeedHold {
@@ -143,6 +147,21 @@ pub(crate) fn web(url: &Url) -> bool {
         && url.has_host()
         && url.username().is_empty()
         && url.password().is_none()
+}
+
+/// Remote videos play through the relay, which repeats failed requests. Stremio
+/// Service answers on this computer. mpv must open a playlist itself.
+fn relay(url: &Url, service: &Url) -> Option<Relay> {
+    let playlist = url.path().rsplit_once('.').is_some_and(|(_, extension)| {
+        ["m3u8", "m3u", "mpd"]
+            .iter()
+            .any(|name| extension.eq_ignore_ascii_case(name))
+    });
+    if !web(url) || playlist || url.origin() == service.origin() {
+        return None;
+    }
+    let _runtime = IO.enter();
+    Relay::for_player(url.clone()).ok()
 }
 
 fn magnet(url: &Url) -> Option<StreamSource> {
@@ -464,6 +483,29 @@ impl Playing {
         })
     }
 
+    pub fn load_error(&self) -> Option<String> {
+        let error = self
+            .state
+            .error
+            .as_ref()
+            .filter(|e| e.kind == ErrorKind::Load)?;
+        let Some(failure) = self.relay.as_ref().and_then(Relay::failure) else {
+            return Some(error.message.clone());
+        };
+        let server = if failure.real_debrid {
+            "Real-Debrid's server"
+        } else {
+            "The video server"
+        };
+        Some(match failure.status {
+            Some(status) => format!(
+                "{server} returned an error (HTTP {}). Retry or choose another stream.",
+                status.as_u16()
+            ),
+            None => format!("{server} is not responding. Retry or choose another stream."),
+        })
+    }
+
     pub fn position(&self) -> f64 {
         self.seeking_to
             .map(|(t, _)| t)
@@ -748,9 +790,10 @@ impl State {
             let _ = player.set_volume(choice.volume);
             let _ = player.set_muted(choice.muted);
         }
+        let relay = relay(&url, &settings.streaming_server_url);
         if player
             .open(
-                url.as_str(),
+                relay.as_ref().map_or(url.as_str(), |r| r.url.as_str()),
                 &OpenOptions {
                     headers,
                     start_position,
@@ -827,6 +870,7 @@ impl State {
             ended: false,
             seeking_to: None,
             captions: Default::default(),
+            relay,
         });
         if let Some(remote) = receiver {
             self.cast_continue(remote, start_position.unwrap_or_default());
@@ -860,6 +904,9 @@ impl State {
         };
         // Reopening the outer URL can restart a playlist at item one
         // or resume from a stale library time.
+        if let Some(relay) = &p.relay {
+            relay.forget_failure();
+        }
         if p.player.reload_at(reload.target).is_err() {
             self.tell("Could not reload this video.");
             return;
@@ -989,6 +1036,15 @@ impl State {
         if let Some(message) = notice {
             self.toast = Some((message.to_owned(), Instant::now() + Duration::from_secs(5)));
             changed = true;
+        }
+        // A connection lost during playback leaves no position or tracks.
+        // Keep them so that Retry continues from here.
+        if state.idle
+            && state.error.is_some()
+            && matches!(p.setup, TrackSetup::Ready)
+            && let Some(reload) = p.reload_target()
+        {
+            p.setup = TrackSetup::Reload(reload);
         }
         p.state = state;
         if let Some(hold) = &mut p.hold

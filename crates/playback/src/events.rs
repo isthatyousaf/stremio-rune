@@ -2,6 +2,7 @@
 
 use std::ffi::{CStr, c_int};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use crate::mpv::{Mpv, Node, error_string};
 use crate::{
@@ -51,6 +52,10 @@ macro_rules! dolby_vision {
 const DOLBY_VISION: &str = dolby_vision!("");
 const DOLBY_VISION_HW: &str = dolby_vision!("hwdownload,format=p010le,");
 
+/// An end further than this from the last played position needs an explanation.
+const END_MARGIN: f64 = 5.;
+const LOST_CONNECTION: &str = "The connection to the server was lost.";
+
 /// Observed properties; the observation id is the index + 1.
 const OBSERVED: &[(&CStr, c_int)] = &[
     (c"time-pos", ffi::FORMAT_DOUBLE),
@@ -98,6 +103,12 @@ struct Video {
     filter: &'static str,
     map_in_filter: bool,
     filter_start: u64,
+    /// The last position that playback actually reached.
+    played: Option<f64>,
+    /// A request failed since the file was opened.
+    lost_request: bool,
+    /// mpv jumped to the end. Nothing is published until its warnings are read.
+    held: Option<Instant>,
 }
 
 impl Video {
@@ -133,6 +144,109 @@ impl Video {
         }
     }
 
+    /// mpv moves the position to the end when it cannot read any further.
+    /// Without this check a failed request looks like a finished video. A
+    /// requested position proves nothing until playback has reached it.
+    fn short_of(&self, end: f64, target: Option<f64>) -> bool {
+        match target {
+            Some(target) => target < end - 0.5,
+            None => self.played.is_some_and(|played| end - played > END_MARGIN),
+        }
+    }
+
+    /// The end is real. Entries of a remote playlist follow each other, and
+    /// only the last one ends playback.
+    fn finish(&mut self, mpv: &Mpv, shared: &Shared) -> bool {
+        if has_next(mpv) {
+            let batch = shared.transport();
+            if batch.accepts(self.entry) {
+                let _ = mpv.command(0, &["playlist-next"]);
+                let _ = mpv.set_string("pause", crate::yes_no(batch.paused));
+            }
+            return false;
+        }
+        shared.state().eof = true;
+        true
+    }
+
+    fn accept_position(&mut self, shared: &Shared, position: Option<f64>) -> bool {
+        let Some(position) = position else {
+            return true;
+        };
+        let target = shared.transport().seek_target;
+        let duration = shared.state().duration;
+        if duration.is_some_and(|end| position > end - 0.5 && self.short_of(end, target)) {
+            self.held.get_or_insert_with(Instant::now);
+            return false;
+        }
+        self.played = Some(position);
+        true
+    }
+
+    /// All events that mpv sent before the jump have been read.
+    fn release(&mut self, mpv: &Mpv, shared: &Shared) -> bool {
+        let Some(since) = self.held else {
+            return false;
+        };
+        // An unrelated wakeup can return before the messages are read.
+        if since.elapsed() < Duration::from_millis(15) {
+            return false;
+        }
+        let ended = mpv.property(c"eof-reached").as_deref() == Some("yes");
+        if self.lost_request {
+            if ended {
+                self.held = None;
+                return self.fail(mpv, shared);
+            }
+            // The position can change just before mpv reports the end.
+            if since.elapsed() < Duration::from_secs(1) {
+                return false;
+            }
+        }
+        self.held = None;
+        let position = mpv.property(c"time-pos").and_then(|v| v.parse().ok());
+        let seeking = mpv.property(c"seeking").as_deref() == Some("yes");
+        self.played = position;
+        let mut batch = shared.transport();
+        if !batch.accepts(self.entry) {
+            return false;
+        }
+        batch.seek_target = None;
+        let mut state = shared.state();
+        if state.idle || state.loading {
+            return false;
+        }
+        state.position = position;
+        state.seeking = seeking;
+        drop(state);
+        drop(batch);
+        if ended {
+            self.finish(mpv, shared);
+        }
+        true
+    }
+
+    fn fail(&mut self, mpv: &Mpv, shared: &Shared) -> bool {
+        let mut batch = shared.transport();
+        if !batch.interrupt(mpv, self.entry) {
+            return false;
+        }
+        shared.render.clear();
+        let mut state = shared.state();
+        state.error = Some(PlaybackError {
+            kind: ErrorKind::Load,
+            message: LOST_CONNECTION.into(),
+        });
+        state.idle = true;
+        state.loading = false;
+        state.eof = false;
+        state.seeking = false;
+        state.buffering = false;
+        state.position = None;
+        state.paused = batch.paused;
+        true
+    }
+
     // An accepted libplacebo graph can fail during Vulkan initialization.
     // mpv then keeps presenting PQ/HLG unchanged. Allow several actual draws
     // for reconfiguration, so a paused or buffering video doesn't time out.
@@ -151,15 +265,24 @@ impl Video {
     }
 }
 
+fn has_next(mpv: &Mpv) -> bool {
+    let number = |name| mpv.property(name).and_then(|v| v.parse::<i64>().ok());
+    number(c"playlist-pos")
+        .zip(number(c"playlist-count"))
+        .is_some_and(|(current, count)| current >= 0 && current + 1 < count)
+}
+
 pub(crate) fn run(mpv: &Mpv, shared: &Shared, map_in_filter: bool) {
     let mut video = Video {
         map_in_filter,
         ..Video::default()
     };
     loop {
+        // mpv sends log messages last, so a held position waits for a timeout.
+        let timeout = if video.held.is_some() { 0.02 } else { -1.0 };
         // SAFETY: valid handle; only this thread waits for events. The event
         // stays valid until the next mpv_wait_event call.
-        let event = unsafe { &*ffi::mpv_wait_event(mpv.raw(), -1.0) };
+        let event = unsafe { &*ffi::mpv_wait_event(mpv.raw(), timeout) };
         if shared.closed.load(Ordering::SeqCst) || event.event_id == ffi::EVENT_SHUTDOWN {
             return;
         }
@@ -167,8 +290,13 @@ pub(crate) fn run(mpv: &Mpv, shared: &Shared, map_in_filter: bool) {
             let prepared = crate::display::change(mpv, requested);
             shared.render.target_ready(requested, prepared);
         }
-        // SAFETY: `event` was just returned by mpv_wait_event.
-        if unsafe { handle(mpv, shared, &mut video, event) } {
+        let changed = if event.event_id == ffi::EVENT_NONE {
+            video.release(mpv, shared)
+        } else {
+            // SAFETY: `event` was just returned by mpv_wait_event.
+            unsafe { handle(mpv, shared, &mut video, event) }
+        };
+        if changed {
             shared.notify();
         }
     }
@@ -178,7 +306,7 @@ pub(crate) fn run(mpv: &Mpv, shared: &Shared, map_in_filter: bool) {
 // the decoded frame's timestamp after the seek ends. Publish the latter
 // together with completion. Synchronous reads run only on the event thread
 // with no player locks held.
-fn seek_changed(mpv: &Mpv, shared: &Shared, seeking: bool) -> bool {
+fn seek_changed(mpv: &Mpv, shared: &Shared, video: &mut Video, seeking: bool) -> bool {
     {
         let mut state = shared.state();
         if state.idle || state.seeking == seeking {
@@ -194,6 +322,10 @@ fn seek_changed(mpv: &Mpv, shared: &Shared, seeking: bool) -> bool {
         // A later seek has already started.
         return false;
     }
+    if !video.accept_position(shared, position) {
+        return false;
+    }
+    shared.transport().seek_target = None;
     let mut state = shared.state();
     if state.idle || state.loading {
         return false;
@@ -209,10 +341,33 @@ fn seek_changed(mpv: &Mpv, shared: &Shared, seeking: bool) -> bool {
 /// `event` must be the current event returned by `mpv_wait_event`.
 unsafe fn handle(mpv: &Mpv, shared: &Shared, video: &mut Video, event: &ffi::mpv_event) -> bool {
     match event.event_id {
-        ffi::EVENT_SEEK => seek_changed(mpv, shared, true),
+        ffi::EVENT_SEEK => seek_changed(mpv, shared, video, true),
         // Prefer the corresponding seeking=false if the property changed.
         // A quick seek may coalesce both notifications into one restart.
-        ffi::EVENT_PLAYBACK_RESTART if !video.observed_seeking => seek_changed(mpv, shared, false),
+        ffi::EVENT_PLAYBACK_RESTART => {
+            let is = |name| mpv.property(name).as_deref() == Some("yes");
+            if !is(c"seeking") && !is(c"eof-reached") {
+                // The first frame at the requested position is ready.
+                shared.transport().seek_target = None;
+            }
+            !video.observed_seeking && seek_changed(mpv, shared, video, false)
+        }
+        ffi::EVENT_LOG_MESSAGE => {
+            // SAFETY: LOG_MESSAGE carries an mpv_event_log_message with C
+            // strings valid until the next call to mpv_wait_event.
+            let (message, prefix, text) = unsafe {
+                let message = &*event.data.cast::<ffi::mpv_event_log_message>();
+                (
+                    message,
+                    CStr::from_ptr(message.prefix).to_bytes(),
+                    CStr::from_ptr(message.text).to_string_lossy(),
+                )
+            };
+            // mpv's HTTP client is "curl". Older versions only use FFmpeg.
+            video.lost_request |= text.contains("HTTP error")
+                || (prefix == b"curl" && message.log_level <= ffi::LOG_LEVEL_ERROR);
+            false
+        }
         ffi::EVENT_PROPERTY_CHANGE => {
             // SAFETY: PROPERTY_CHANGE carries an mpv_event_property.
             let prop = unsafe { &*event.data.cast::<ffi::mpv_event_property>() };
@@ -242,9 +397,27 @@ unsafe fn handle(mpv: &Mpv, shared: &Shared, video: &mut Video, event: &ffi::mpv
             }
             if name == "seeking" {
                 video.observed_seeking = value.as_bool();
-                return seek_changed(mpv, shared, video.observed_seeking);
+                return seek_changed(mpv, shared, video, video.observed_seeking);
             }
             if name == "duration" && video.open_ended_transport {
+                return false;
+            }
+            if name == "time-pos" && !video.accept_position(shared, value.as_f64()) {
+                return false;
+            }
+            if name == "eof-reached" && value.as_bool() {
+                let target = shared.transport().seek_target;
+                let duration = shared.state().duration;
+                // Without a duration only a warning tells a lost connection
+                // from the end of a broadcast.
+                if duration.is_none_or(|end| video.short_of(end, target)) {
+                    video.held.get_or_insert_with(Instant::now);
+                    return false;
+                }
+                return video.finish(mpv, shared);
+            }
+            // mpv pauses at the end of every entry.
+            if name == "pause" && value.as_bool() && !shared.transport().paused && has_next(mpv) {
                 return false;
             }
             let mut state = shared.state();
@@ -274,12 +447,16 @@ unsafe fn handle(mpv: &Mpv, shared: &Shared, video: &mut Video, event: &ffi::mpv
             // SAFETY: START_FILE carries an mpv_event_start_file.
             video.entry =
                 unsafe { &*event.data.cast::<ffi::mpv_event_start_file>() }.playlist_entry_id;
-            let batch = shared.transport();
+            let mut batch = shared.transport();
             if !batch.accepts(video.entry) {
                 return false;
             }
             video.filter = "";
             video.open_ended_transport = false;
+            video.played = Some(0.);
+            batch.seek_target = batch.start;
+            video.lost_request = false;
+            video.held = None;
             shared.render.clear();
             let mut st = shared.state();
             *st = PlaybackState {
@@ -308,6 +485,8 @@ unsafe fn handle(mpv: &Mpv, shared: &Shared, video: &mut Video, event: &ffi::mpv
             let open_ended = mpv.property(c"file-format").as_deref() == Some("mpegts")
                 && (mpv.property(c"seekable").as_deref() == Some("no")
                     || mpv.property(c"partially-seekable").as_deref() == Some("yes"));
+            // The first position can arrive before mpv reports the duration.
+            let duration = mpv.property(c"duration").and_then(|v| v.parse().ok());
             let mut batch = shared.transport();
             if !batch.accepts(video.entry) {
                 return false;
@@ -315,9 +494,7 @@ unsafe fn handle(mpv: &Mpv, shared: &Shared, video: &mut Video, event: &ffi::mpv
             batch.loaded();
             video.open_ended_transport = open_ended;
             let mut state = shared.state();
-            if open_ended {
-                state.duration = None;
-            }
+            state.duration = duration.filter(|_| !open_ended);
             state.loading = false;
             true
         }

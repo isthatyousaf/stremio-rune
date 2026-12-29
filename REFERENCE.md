@@ -95,7 +95,7 @@ HDR requires Wayland color management and a window that accepts linear HDR frame
 
 ## Streaming and downloads
 
-Local files and ordinary HTTP streams play directly. Web-only players open in the browser. **Open on YouTube** opens the watch page if Stremio Service cannot play a trailer.
+Local files and ordinary HTTP streams play directly. Rune repeats a request for a remote video up to six times if the server does not respond or reports a temporary error. That includes HTTP 400 from Real-Debrid, which it sends for valid requests. If the connection is lost for good, playback stops with an error. The next episode does not start, and **Retry** continues from the same position. Web-only players open in the browser. **Open on YouTube** opens the watch page if Stremio Service cannot play a trailer.
 
 By default Rune checks `127.0.0.1:11470` before starting its bundled service on demand. **Settings → Streaming** selects another server. Torrents can upload data to peers during playback or download.
 

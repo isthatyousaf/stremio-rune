@@ -15,7 +15,8 @@
 //! watch-later state, youtube-dl hook, default bindings or terminal output;
 //! no auto-loaded sidecar subtitles/audio/cover art, no unsafe playlist
 //! entries, and only `http(s)://`, `file://` and absolute-path sources.
-//! mpv logging is disabled entirely so URLs and headers are never logged.
+//! mpv's log is never written anywhere because it can contain URLs. The event
+//! thread only checks warnings for a failed request.
 //!
 //! libmpv requires the process `LC_NUMERIC` locale to be `"C"` (the default
 //! for Rust programs unless something calls `setlocale`).
@@ -426,7 +427,8 @@ const OPTIONS: &[(&str, &str)] = &[
     ("load-unsafe-playlists", "no"),
     ("directory-mode", "ignore"),
     ("idle", "yes"),
-    ("keep-open", "yes"),
+    // The event thread advances a playlist once it knows that an end is real.
+    ("keep-open", "always"),
     ("hwdec", "no"),
     ("osd-level", "0"),
 ];
@@ -546,6 +548,7 @@ impl Player {
         let mpv = Arc::new(mpv);
         events::observe(&mpv)?;
         mpv.register_load_hook()?;
+        mpv.receive_warnings()?;
 
         let shared = Arc::new(Shared {
             state: Mutex::new(PlaybackState::default()),
@@ -652,6 +655,7 @@ impl Player {
         }
         self.shared().render.clear();
         batch.open(mpv, source, start, headers)?;
+        batch.paused = options.paused;
         if !options.paused {
             mpv.set_string("pause", "no")?;
         }
@@ -710,20 +714,28 @@ impl Player {
 
     /// Pauses or resumes.
     pub fn set_paused(&self, paused: bool) -> Result<(), Error> {
-        let _batch = self.shared().transport();
+        let mut batch = self.shared().transport();
+        batch.paused = paused;
         self.mpv().set_string("pause", yes_no(paused))
     }
 
     /// Seeks to an absolute position in seconds.
     pub fn seek(&self, seconds: f64) -> Result<(), Error> {
-        let target = finite(seconds)?.max(0.0).to_string();
-        self.mpv().command(0, &["seek", &target, "absolute"])
+        let target = finite(seconds)?.max(0.0);
+        let mut batch = self.shared().transport();
+        batch.seek_target = Some(target);
+        self.mpv()
+            .command(0, &["seek", &target.to_string(), "absolute"])
     }
 
     /// Seeks relative to the current position in seconds.
     pub fn seek_relative(&self, seconds: f64) -> Result<(), Error> {
-        let delta = finite(seconds)?.to_string();
-        self.mpv().command(0, &["seek", &delta, "relative"])
+        let delta = finite(seconds)?;
+        let mut batch = self.shared().transport();
+        let from = batch.seek_target.or(self.shared().state().position);
+        batch.seek_target = from.map(|t| t + delta);
+        self.mpv()
+            .command(0, &["seek", &delta.to_string(), "relative"])
     }
 
     /// Sets the volume, clamped to 0-130 (above 100 boosts in software).

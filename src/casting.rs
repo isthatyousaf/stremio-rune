@@ -1,7 +1,5 @@
 //! Transfer playback only after the user chooses a receiver. Keep libmpv
 //! paused so switching back to this computer does not reload the stream.
-mod relay;
-
 use rune::Tx;
 use rune_cast::{
     CastSession, CastStatus, Connection, Device, IdleReason, Media, PlayerState, SubtitleTrack,
@@ -16,8 +14,8 @@ use crate::{
     State,
     engine::IO,
     playback::{Playing, web},
+    relay::{Relay, Source},
 };
-use relay::{Relay, Source};
 
 #[derive(Default)]
 pub(crate) enum Panel {

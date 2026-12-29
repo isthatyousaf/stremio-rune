@@ -5,7 +5,7 @@ mod prompts;
 mod transcript;
 
 use rune::{Color, El, SurfaceFit, Tx, col, el, row};
-use rune_playback::{ErrorKind, Track};
+use rune_playback::Track;
 use stremio_core::{models::common::Loadable, types::player::VideoScale};
 
 use super::{Choice, Ui, button};
@@ -99,7 +99,7 @@ impl Ui<'_> {
             );
         }
         let state = &p.state;
-        if let Some(err) = state.error.as_ref().filter(|e| e.kind == ErrorKind::Load) {
+        if let Some(error) = p.load_error() {
             let mut buttons = row()
                 .gap(u)
                 .child(
@@ -139,7 +139,7 @@ impl Ui<'_> {
             } else if youtube.is_some() {
                 "This YouTube video could not play here. Retry or open it in your browser."
             } else {
-                err.message.as_str()
+                error.as_str()
             };
             if let Some(url) = youtube {
                 buttons = col().center().gap(u).child(buttons).child(

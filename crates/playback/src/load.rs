@@ -14,10 +14,14 @@ pub(super) struct Transport {
     selection: Selection,
     remote: bool,
     headers: Vec<String>,
-    start: Option<f64>,
+    /// The requested position, until the video has loaded.
+    pub start: Option<f64>,
     playlist_index: Option<usize>,
     retry_unknown: bool,
-    manual_reload: bool,
+    /// The pause state requested by the user. mpv also pauses at the end.
+    pub paused: bool,
+    /// A requested position that playback has not reached yet.
+    pub seek_target: Option<f64>,
 }
 
 enum Selection {
@@ -27,8 +31,8 @@ enum Selection {
     Retrying(i64),
     // Restarting the same entry sends END_FILE for the old decoder first.
     Reloading(i64),
-    // A normal playlist may skip a bad entry. A failed manual reload
-    // must stay on that entry for the user's next Retry.
+    // Stay on this entry for the user's next Retry. A video that cannot
+    // load must never start the next one.
     Failed(i64),
     // mpv can expand a playlist into entries without another loadfile.
     Playlist,
@@ -53,7 +57,8 @@ impl Transport {
             start: None,
             playlist_index: None,
             retry_unknown: false,
-            manual_reload: false,
+            paused: false,
+            seek_target: None,
         }
     }
 
@@ -63,7 +68,7 @@ impl Transport {
         self.start = None;
         self.playlist_index = None;
         self.retry_unknown = false;
-        self.manual_reload = false;
+        self.seek_target = None;
     }
 
     pub fn open(
@@ -92,8 +97,8 @@ impl Transport {
         self.serial = self.serial.wrapping_add(1).max(FIRST_LOAD);
         mpv.command(self.serial, &["playlist-play-index", &index.to_string()])?;
         self.start = Some(start);
+        self.seek_target = None;
         self.selection = Selection::Reloading(entry);
-        self.manual_reload = true;
         Ok(())
     }
 
@@ -114,12 +119,11 @@ impl Transport {
 
     pub fn accepts(&self, entry: i64) -> bool {
         match self.selection {
-            Selection::Stopped | Selection::AwaitingReply => false,
+            Selection::Stopped | Selection::AwaitingReply | Selection::Failed(_) => false,
             Selection::Entry(id) | Selection::Retrying(id) | Selection::Reloading(id) => {
                 id == entry
             }
             Selection::Playlist => true,
-            Selection::Failed(_) => !self.manual_reload,
         }
     }
 
@@ -172,9 +176,22 @@ impl Transport {
     }
 
     pub fn loaded(&mut self) {
-        self.manual_reload = false;
         self.start = None;
         self.retry_unknown = false;
+    }
+
+    /// The connection was lost and mpv took it for the end of this entry.
+    /// Unload it, but keep it selected for a reload.
+    pub fn interrupt(&mut self, mpv: &Mpv, entry: i64) -> bool {
+        if !self.accepts(entry) {
+            return false;
+        }
+        self.selection = Selection::Failed(entry);
+        self.seek_target = None;
+        let _ = mpv.idle_playlist();
+        // Undo the pause that mpv applies at the end of a file.
+        let _ = mpv.set_string("pause", crate::yes_no(self.paused));
+        true
     }
 
     /// Suppress obsolete events and a recoverable format error. Restarting the
@@ -200,10 +217,10 @@ impl Transport {
             self.selection = Selection::Retrying(end.playlist_entry_id);
             return false;
         }
-        if end.reason == ffi::END_FILE_REASON_ERROR && self.manual_reload {
+        if end.reason == ffi::END_FILE_REASON_ERROR {
             // mpv may already have queued the next START_FILE. Keep that
             // entry out of the load hook and leave the playlist intact.
-            mpv.idle_playlist();
+            let _ = mpv.idle_playlist();
         }
         if end.reason != ffi::END_FILE_REASON_REDIRECT {
             self.start = None;

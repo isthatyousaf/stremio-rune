@@ -75,6 +75,13 @@ impl Mpv {
         check(unsafe { ffi::mpv_hook_add(self.0, 0, c"on_load".as_ptr(), 0) })
     }
 
+    /// Deliver warnings to the event thread. It only checks them for a failed
+    /// request, because they can contain the media URL.
+    pub fn receive_warnings(&self) -> Result<(), Error> {
+        // SAFETY: valid handle and static C string.
+        check(unsafe { ffi::mpv_request_log_messages(self.0, c"warn".as_ptr()) })
+    }
+
     pub fn load_position(&self, seconds: f64) -> Result<(), Error> {
         let position = cstring(&seconds.to_string())?;
         // SAFETY: both strings are valid during this synchronous hook call.
@@ -87,12 +94,9 @@ impl Mpv {
         })
     }
 
-    /// Stop automatic advancement without discarding any entries. Complete
-    /// this before exposing the error so a later Retry cannot race the stop.
-    pub fn idle_playlist(&self) {
-        // SAFETY: both arguments are static C strings. If the property is
-        // unavailable the load hook still rejects unintended entries.
-        unsafe { ffi::mpv_set_property_string(self.0, c"playlist-pos".as_ptr(), c"-1".as_ptr()) };
+    /// Unload the current entry without discarding any.
+    pub fn idle_playlist(&self) -> Result<(), Error> {
+        self.command(0, &["stop", "keep-playlist"])
     }
 
     /// Never start a request with missing file options or for a stale entry.

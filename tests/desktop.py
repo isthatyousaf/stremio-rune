@@ -55,7 +55,7 @@ class Addon(BaseHTTPRequestHandler):
             self.send_json({"streams": [dict(url=base+f"/episode/{episode}.mp4", name="Local series",
                                              behaviorHints={"bingeGroup": episode if getattr(self.server, "picker", False) else "test-series"})]})
         elif path.startswith("/episode/"):
-            self.respond(self.server.clip, "video/mp4")
+            self.respond(self.server.clip, "video/mp4", getattr(self.server, "lose_rest", False))
         elif path.startswith("/subtitles/series/"):
             self.send_json({"subtitles": []})
         elif path == "/meta/movie/rune:demo.json":
@@ -74,7 +74,7 @@ class Addon(BaseHTTPRequestHandler):
             if self.headers.get("Range") in (None, "bytes=0-") and getattr(self.server, "until_failure", 0):
                 self.server.until_failure -= 1
                 if not self.server.until_failure:
-                    self.send_error(503)
+                    self.send_error(self.server.failure)
                     return
             self.respond(self.server.clip, "video/mp4")
         elif path == "/test.srt":
@@ -89,7 +89,7 @@ class Addon(BaseHTTPRequestHandler):
     def send_json(self, obj):
         self.respond(json.dumps(obj).encode(), "application/json")
 
-    def respond(self, data, content_type):
+    def respond(self, data, content_type, lose_rest=False):
         size = len(data)
         byte_range = self.headers.get("Range")
         start, end = 0, size
@@ -101,6 +101,9 @@ class Addon(BaseHTTPRequestHandler):
             if start >= end:
                 self.send_error(416)
                 return
+            if lose_rest and start >= size//2:
+                self.send_error(404)
+                return
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {start}-{end-1}/{size}")
         else:
@@ -110,7 +113,8 @@ class Addon(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(end-start))
         self.end_headers()
         try:
-            self.wfile.write(data[start:end])
+            self.wfile.write(data[start:size//2 if lose_rest else end])
+            self.close_connection = self.close_connection or lose_rest
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -186,6 +190,14 @@ def series(folder, server):
         tree = run(folder, name, picker[:-1] + [action, tap(5.6, "stream-0")], 6.8)
         assert server.fail_next == 0 and "Second episode" in tree and "Unmute" in tree, name
     server.picker = False
+    # The server loses the second half of episode 1. That is not its end.
+    server.hits.clear()
+    server.lose_rest = True
+    lost = start + [key(3.4, "8")]
+    tree = run(folder, "lost-connection", lost, 6.5)
+    assert ("/episode/rune:show:1:2.mp4", None) not in server.hits, "A failed episode started the next one"
+    assert "player-error" in tree and "HTTP 404" in tree, "No error for the lost connection"
+    server.lose_rest = False
     server.hits.clear()
     run(folder, "autoplay", start + [key(3.4, "End")], 6.5)
     assert ("/episode/rune:show:1:2.mp4", None) in server.hits, "Autoplay did not start episode 2"
@@ -239,7 +251,12 @@ def main(folder):
             assert "Test subtitle" in tree and "sub-variant-0-selected" in tree
             assert server.hits.count(("/test.srt", None)) == 1, "Selected subtitle was downloaded again"
             assert server.hits.count(("/movie.mp4", "media-only")) >= 4, "Video did not reopen"
-            server.until_failure = 2
+            # The player repeats a temporary failure without showing it.
+            server.until_failure, server.failure = 1, 503
+            server.hits.clear()
+            tree = run(folder, "temporary-failure", flow, 5.4)
+            assert not server.until_failure and "player-error" not in tree and "00:00:42" in tree
+            server.until_failure, server.failure = 2, 404
             server.hits.clear()
             retry = reload_stream[:-1] + [tap(6.2, "retry-media"), tap(7.6, "subtitles")]
             tree = run(folder, "retry-reload", retry, 8.4)

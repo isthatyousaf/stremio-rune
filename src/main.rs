@@ -14,6 +14,7 @@ mod links;
 mod media;
 mod navigation;
 mod playback;
+mod relay;
 mod startup;
 mod tray;
 mod ui;

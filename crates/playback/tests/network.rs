@@ -172,6 +172,26 @@ fn hls_over_http_sends_headers_on_every_request() {
 }
 
 #[test]
+fn hls_that_loses_its_remaining_segments_is_an_error() {
+    let dir = hls_dir();
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n");
+    playlist += "#EXTINF:1,\nseg0.ts\n";
+    for n in 0..5 {
+        playlist += &format!("#EXTINF:4,\nlost{n}.ts\n");
+    }
+    playlist += "#EXT-X-ENDLIST\n";
+    std::fs::write(dir.join("lost.m3u8"), playlist).unwrap();
+    let (base, _) = serve(dir);
+    let h = Harness::new((160, 160));
+    h.player
+        .open(&format!("{base}/lost.m3u8"), &OpenOptions::default())
+        .unwrap();
+    let (state, _) = h.wait("lost segments", |s, _| s.eof || s.error.is_some());
+    assert_eq!(state.error.map(|e| e.kind), Some(ErrorKind::Load));
+    assert!(!state.eof);
+}
+
+#[test]
 fn a_local_playlist_can_follow_network_playback() {
     let (base, _requests) = serve(hls_dir());
     let h = Harness::new((160, 160));
