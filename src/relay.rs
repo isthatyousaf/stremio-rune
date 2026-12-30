@@ -7,9 +7,12 @@
 //! it reports a failed first request as a broken video, and a later one as the
 //! end of the file.
 mod debrid;
+#[cfg(test)]
+mod fake;
+mod opening;
 
 use data_encoding::HEXLOWER;
-use futures::{StreamExt, stream, stream::FuturesUnordered};
+use futures::{Stream, StreamExt, stream, stream::FuturesUnordered};
 use http::{
     Method, Request, Response, StatusCode,
     header::{self, HeaderMap, HeaderValue},
@@ -22,6 +25,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -43,6 +47,7 @@ use tower_service::Service;
 use url::Url;
 
 use debrid::{Ask, Debrid};
+use opening::{Kept, Parked, Tail};
 
 type Body = UnsyncBoxBody<Bytes, io::Error>;
 
@@ -88,7 +93,8 @@ pub(crate) enum Source {
     /// For a receiver: send only these headers and never follow a redirect.
     Stream(Url, HeaderMap),
     /// For mpv: forward its headers and redirects as if it had connected itself.
-    Player(Url),
+    /// The size of the file is a hint.
+    Player(Url, Option<u64>),
 }
 
 /// Why a request of the player failed for good.
@@ -115,6 +121,10 @@ struct Session {
     downloads: AtomicU32,
     switch: Notify,
     switches: AtomicU32,
+    /// The end of the file, once it is requested.
+    tail: Mutex<Option<Tail>>,
+    /// A download from the start that mpv left, with a number.
+    parked: Mutex<(u64, Option<Parked>)>,
 }
 
 fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -148,14 +158,15 @@ impl Relay {
         Self::listen(socket.local_addr()?.ip(), receiver.ip(), source, debrid)
     }
 
-    /// Serves mpv in this process. Call it inside the runtime.
-    pub fn for_player(url: Url) -> io::Result<Self> {
-        Self::with_servers(url, debrid::SHARED.clone())
+    /// Serves mpv in this process. Call it inside the runtime. `size` is what
+    /// the add-on says about the file.
+    pub fn for_player(url: Url, size: Option<u64>) -> io::Result<Self> {
+        Self::with_servers(url, size, debrid::SHARED.clone())
     }
 
-    fn with_servers(url: Url, debrid: Arc<Debrid>) -> io::Result<Self> {
+    fn with_servers(url: Url, size: Option<u64>, debrid: Arc<Debrid>) -> io::Result<Self> {
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        Self::listen(loopback, loopback, Source::Player(url), debrid)
+        Self::listen(loopback, loopback, Source::Player(url, size), debrid)
     }
 
     /// The video arrives too slowly. Continue from another Real-Debrid server.
@@ -295,16 +306,20 @@ async fn serve_request(
                     Err(failure) => failure.response(),
                 }
             }
-            Source::Player(url) => {
+            Source::Player(url, size) => {
                 let mut headers = req.headers().clone();
                 for name in [header::HOST, header::CONNECTION, header::ACCEPT_ENCODING] {
                     headers.remove(name);
                 }
-                match service.play(url, req.method(), &headers).await {
-                    Ok((reply, server)) => service.forward(reply, Some(url), server),
-                    Err(failure) => {
-                        *lock(&service.session.failure) = Some(failure);
-                        failure.response()
+                if let Some(response) = service.from_memory(req.method(), &headers).await {
+                    response
+                } else {
+                    match service.play(url, *size, req.method(), &headers).await {
+                        Ok((reply, server)) => service.forward(reply, Some(url), server),
+                        Err(failure) => {
+                            *lock(&service.session.failure) = Some(failure);
+                            failure.response()
+                        }
                     }
                 }
             }
@@ -513,42 +528,80 @@ fn direct(original: &Url) -> Response<Body> {
 
 /// The body of a reply on its way to the player.
 struct Download {
-    reply: reqwest::Response,
-    first: Option<Bytes>,
+    reply: Option<reqwest::Response>,
+    /// Data that is here already.
+    ready: VecDeque<Bytes>,
     service: Arc<ServiceState>,
     /// The Real-Debrid server. Another one can continue this download.
     server: Option<Url>,
     /// What the server still has to send, if it told so.
     missing: Option<u64>,
+    /// All data so far, for a download that began at the start of the file.
+    kept: Option<Kept>,
 }
 
 impl Download {
     fn new((reply, first): Reply, service: Arc<ServiceState>, server: Option<Url>) -> Self {
-        if server.is_some() {
-            service.session.downloads.fetch_add(1, Relaxed);
-        }
-        let missing = Extent::of(&reply)
-            .and_then(|extent| extent.length)
-            .filter(|_| server.is_some());
-        Self {
-            missing,
-            reply,
-            first,
+        let extent = Extent::of(&reply).filter(|_| server.is_some());
+        let mut download = Self {
+            missing: extent.as_ref().and_then(|extent| extent.length),
+            kept: extent
+                .filter(|extent| {
+                    extent.start == 0 && extent.size.is_some() && extent.length == extent.size
+                })
+                .map(|_| Kept::default()),
+            reply: Some(reply),
+            ready: VecDeque::new(),
             service,
             server,
+        };
+        download.begin();
+        if let Some(first) = first {
+            download.arrived(&first);
+            download.ready.push_back(first);
+        }
+        download
+    }
+
+    /// Continues where mpv left the start of the file.
+    fn resume(parked: Parked, ready: VecDeque<Bytes>, service: Arc<ServiceState>) -> Self {
+        let download = Self {
+            reply: Some(parked.reply),
+            ready,
+            service,
+            server: Some(parked.server),
+            missing: parked.missing,
+            kept: Some(parked.kept),
+        };
+        download.begin();
+        download
+    }
+
+    fn begin(&self) {
+        if self.server.is_some() {
+            self.service.session.downloads.fetch_add(1, Relaxed);
         }
     }
 
-    async fn next(mut self) -> Option<(io::Result<Frame<Bytes>>, Self)> {
+    fn arrived(&mut self, data: &Bytes) {
         let session = &self.service.session;
+        session.received.fetch_add(data.len() as u64, Relaxed);
+        if let Some(missing) = &mut self.missing {
+            *missing = missing.saturating_sub(data.len() as u64);
+        }
+        self.kept.take_if(|kept| !kept.push(data));
+    }
+
+    async fn next(mut self) -> Option<(io::Result<Frame<Bytes>>, Self)> {
+        if let Some(data) = self.ready.pop_front() {
+            return Some((Ok(Frame::data(data)), self));
+        }
         let replaceable = self.server.is_some();
-        let data = if let Some(first) = self.first.take() {
-            Ok(Some(first))
-        } else {
-            tokio::select! {
-                data = self.reply.chunk() => data.map_err(|_| "media read failed"),
-                () = tokio::time::sleep(STALL), if replaceable => Err("the server stopped sending"),
-                () = session.switch.notified(), if replaceable => Err("the server is too slow"),
+        let data = tokio::select! {
+            data = self.reply.as_mut()?.chunk() => data.map_err(|_| "media read failed"),
+            () = tokio::time::sleep(STALL), if replaceable => Err("the server stopped sending"),
+            () = self.service.session.switch.notified(), if replaceable => {
+                Err("the server is too slow")
             }
         };
         // A body without a length can end early and still look complete.
@@ -558,40 +611,98 @@ impl Download {
             }
             data => data,
         };
-        if let (Ok(Some(data)), Some(missing)) = (&data, &mut self.missing) {
-            *missing = missing.saturating_sub(data.len() as u64);
-        }
-        // mpv asks for the rest. That request must find another server.
-        if data.is_err() {
-            if let Some(server) = &self.server {
-                self.service.debrid.demote(server);
+        match data {
+            Ok(Some(data)) => {
+                self.arrived(&data);
+                Some((Ok(Frame::data(data)), self))
             }
-            // hyper drops what it has not written yet when a body fails. Let
-            // it send the start of the reply, or mpv gives up on the video.
-            tokio::task::yield_now().await;
+            Ok(None) => {
+                self.kept = None;
+                None
+            }
+            Err(problem) => {
+                self.kept = None;
+                // mpv asks for the rest. That request must find another server.
+                if let Some(server) = &self.server {
+                    self.service.debrid.demote(server);
+                }
+                // hyper drops what it has not written yet when a body fails.
+                // Let it send the start of the reply, or mpv gives up on the
+                // video.
+                tokio::task::yield_now().await;
+                Some((Err(io::Error::other(problem)), self))
+            }
         }
-        let frame = data.map_err(io::Error::other).transpose()?.map(|data| {
-            session.received.fetch_add(data.len() as u64, Relaxed);
-            Frame::data(data)
-        });
-        Some((frame, self))
     }
 }
 
 impl Drop for Download {
     fn drop(&mut self) {
-        if self.server.is_some() {
-            self.service.session.downloads.fetch_sub(1, Relaxed);
+        let Some(server) = self.server.take() else {
+            return;
+        };
+        let session = &self.service.session;
+        session.downloads.fetch_sub(1, Relaxed);
+        if self.missing.is_some_and(|bytes| bytes > 0)
+            && let (Some(kept), Some(reply)) = (self.kept.take(), self.reply.take())
+        {
+            let parked = Parked {
+                kept,
+                reply,
+                server,
+                missing: self.missing,
+            };
+            parked.store(session);
         }
     }
 }
 
+fn body(data: impl Stream<Item = io::Result<Frame<Bytes>>> + Send + 'static) -> Body {
+    BodyExt::boxed_unsync(StreamBody::new(data))
+}
+
 impl ServiceState {
+    /// Parts of the file that are here already or on their way.
+    async fn from_memory(
+        self: &Arc<Self>,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> Option<Response<Body>> {
+        let range = headers.get(header::RANGE)?.to_str().ok()?;
+        let from = range.strip_prefix("bytes=")?.strip_suffix('-')?;
+        let from: u64 = from.parse().ok()?;
+        let size = (*lock(&self.session.size))?;
+        if *method != Method::GET || from >= size {
+            return None;
+        }
+        let link = lock(&self.session.link).clone();
+        let best = link.map(|link| self.debrid.best(&link));
+        let parked = best.and_then(|best| Parked::take(&self.session, &best, from));
+        let data = if let Some((parked, ready)) = parked {
+            let download = Download::resume(parked, ready, self.clone());
+            body(stream::unfold(download, Download::next))
+        } else {
+            let tail = lock(&self.session.tail).as_ref()?.read(from, size)?;
+            body(stream::iter(tail.await?).map(|data| Ok(Frame::data(data))))
+        };
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {from}-{}/{size}", size - 1),
+            )
+            .header(header::CONTENT_LENGTH, size - from)
+            .body(data)
+            .ok()
+    }
+
     /// Finds the file on Real-Debrid once. Later requests go to its servers
     /// without asking the add-on again.
     async fn play(
         &self,
         url: &Url,
+        size: Option<u64>,
         method: &Method,
         headers: &HeaderMap,
     ) -> Result<(Reply, Option<Url>), Failure> {
@@ -641,12 +752,24 @@ impl ServiceState {
                 *lock(&session.link) = Some(link.clone());
                 link
             };
-            match debrid.fetch(&ask(file), deadline).await {
+            let ask = ask(file);
+            if ask.start() == Some(0) {
+                let mut tail = lock(&session.tail);
+                if tail.is_none() {
+                    *tail = size.and_then(|size| {
+                        Tail::fetch(debrid, &ask.link, &ask.headers, size, session)
+                    });
+                }
+            }
+            match debrid.fetch(&ask, deadline).await {
                 Ok((reply, server)) => return Ok((reply, Some(server))),
                 // The link can expire. The add-on knows a new one. A link
                 // without an add-on must not get its private headers.
                 Err(_) if !resolved && !(debrid.owns)(url) && Instant::now() < deadline => {
                     *lock(&session.link) = None;
+                    // It can be another file of the same size.
+                    *lock(&session.tail) = None;
+                    lock(&session.parked).1 = None;
                 }
                 Err(failure) => return Err(failure),
             }
@@ -687,10 +810,7 @@ impl ServiceState {
         session.real_debrid.store(real_debrid(reply.url()), Relaxed);
         let download = Download::new((reply, first), self.clone(), server);
         response
-            .body(BodyExt::boxed_unsync(StreamBody::new(stream::unfold(
-                download,
-                Download::next,
-            ))))
+            .body(body(stream::unfold(download, Download::next)))
             .unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY))
     }
 }
@@ -769,7 +889,7 @@ mod tests {
     const VIDEO: &str = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nAccept-Ranges: bytes\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDATA";
 
     async fn play(url: &Url) -> (reqwest::Response, Relay) {
-        let relay = Relay::for_player(url.clone()).unwrap();
+        let relay = Relay::for_player(url.clone(), None).unwrap();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -1010,7 +1130,7 @@ mod tests {
         });
         let relay = {
             let _runtime = crate::engine::IO.enter();
-            Relay::for_player(url.parse().unwrap()).unwrap()
+            Relay::for_player(url.parse().unwrap(), None).unwrap()
         };
         let player = Player::new(PlayerConfig {
             audio_output: Some("null".into()),

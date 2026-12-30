@@ -100,6 +100,8 @@ Local files and ordinary HTTP streams play directly. Rune repeats a request for 
 
 A video from Real-Debrid can come from any of its download servers. Rune sends the first request to the server in the add-on’s link and to ten others, and plays from the one that answers first. It compares them again after 30 minutes. A server that fails, stays silent for 2.5 seconds, stops sending or is too slow for the video gives way to the next one. An error page, an incomplete reply, and a reply for another position or with another file size count as failures. Real-Debrid does not document that its servers are interchangeable. If the others stop working, Rune uses the one in the link. These servers never receive an add-on’s private headers.
 
+A large film has its index at the end of the file, and mpv reads the start, the index and the start again before it plays. If the add-on tells the size of the file, Rune requests the last 4 MiB together with the start. It keeps the first download for ten seconds, so mpv can come back to it without a new connection.
+
 Remote videos load ahead into memory, up to 1 GiB and no more than a quarter of the free memory. At 60 Mbit/s that is over two minutes.
 
 By default Rune checks `127.0.0.1:11470` before starting its bundled service on demand. **Settings → Streaming** selects another server. Torrents can upload data to peers during playback or download.

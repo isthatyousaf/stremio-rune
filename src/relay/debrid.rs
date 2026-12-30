@@ -80,7 +80,7 @@ pub(super) struct Ask {
 
 impl Ask {
     /// The first byte that the player wants.
-    fn start(&self) -> Option<u64> {
+    pub fn start(&self) -> Option<u64> {
         let Some(range) = self.headers.get(header::RANGE) else {
             return Some(0);
         };
@@ -213,13 +213,25 @@ impl Debrid {
         self.ranking().entry(server).failures += 1;
     }
 
-    /// The server from the link and all others, each of them once.
+    /// All servers and the one from the link, each of them once.
     fn candidates(&self, assigned: &Url) -> Vec<Url> {
         let others = self.servers.iter().filter(|server| *server != assigned);
-        std::iter::once(assigned).chain(others).cloned().collect()
+        others.chain([assigned]).cloned().collect()
     }
 
-    async fn ask(&self, server: &Url, ask: &Ask) -> Result<Reply, Failure> {
+    #[cfg(test)]
+    pub fn blames(&self, server: &Url) -> bool {
+        self.ranking().entry(server).failures > 0
+    }
+
+    /// The server to ask first for this link.
+    pub fn best(&self, link: &Url) -> Url {
+        let assigned = origin(link);
+        let order = self.ranking().order(self.candidates(&assigned));
+        order.into_iter().next().unwrap_or(assigned)
+    }
+
+    pub async fn ask(&self, server: &Url, ask: &Ask) -> Result<Reply, Failure> {
         let mut url = server.clone();
         url.set_path(ask.link.path());
         url.set_query(ask.link.query());
@@ -389,10 +401,9 @@ impl Debrid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::Relay;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
+    use crate::relay::{
+        Relay,
+        fake::{Act, Fake, LATER, addon, debrid, file, get, plays},
     };
 
     fn server(name: &str) -> Url {
@@ -444,175 +455,6 @@ mod tests {
         }
     }
 
-    /// What a fake server does with a request.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Act {
-        Send,
-        SendAfter(Duration),
-        Refuse(u16),
-        Silence,
-        /// Falls silent after this many bytes.
-        StopAt(usize),
-        /// Closes the connection after this many bytes.
-        CloseAfter(usize),
-        /// The same without a length in the reply.
-        EndAfter(usize),
-        /// The length in the reply contradicts the range.
-        Shorten(usize),
-        /// Refuses one request and sends the next ones.
-        RefuseOnce(u16),
-        /// Any other reply.
-        Raw(&'static str),
-    }
-
-    struct Fake {
-        url: Url,
-        act: Arc<Mutex<Act>>,
-        seen: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Fake {
-        async fn new(act: Act, file: Arc<Vec<u8>>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let fake = Self {
-                url: format!("http://{}/", listener.local_addr().unwrap())
-                    .parse()
-                    .unwrap(),
-                act: Arc::new(Mutex::new(act)),
-                seen: Arc::default(),
-            };
-            let (act, seen) = (fake.act.clone(), fake.seen.clone());
-            tokio::spawn(async move {
-                while let Ok((socket, _)) = listener.accept().await {
-                    let (act, seen, file) = (act.clone(), seen.clone(), file.clone());
-                    tokio::spawn(async move {
-                        let act = {
-                            let mut next = lock(&act);
-                            let act = *next;
-                            if let Act::RefuseOnce(_) = act {
-                                *next = Act::Send;
-                            }
-                            act
-                        };
-                        let _ = Self::answer(socket, act, &seen, &file).await;
-                    });
-                }
-            });
-            fake
-        }
-
-        async fn answer(
-            mut socket: TcpStream,
-            act: Act,
-            seen: &Mutex<Vec<String>>,
-            file: &[u8],
-        ) -> std::io::Result<()> {
-            let mut head = vec![0; 4096];
-            let n = socket.read(&mut head).await?;
-            let head = String::from_utf8_lossy(&head[..n]).to_lowercase();
-            let from = head
-                .split_once("range: bytes=")
-                .and_then(|(_, range)| range.split('-').next()?.parse().ok())
-                .unwrap_or(0);
-            lock(seen).push(head);
-            let mut end = file.len();
-            match act {
-                Act::Send => {}
-                Act::SendAfter(delay) => tokio::time::sleep(delay).await,
-                Act::StopAt(at) => end = at.max(from),
-                Act::CloseAfter(count) | Act::EndAfter(count) | Act::Shorten(count) => {
-                    end = (from + count).min(file.len());
-                }
-                Act::Raw(reply) => return socket.write_all(reply.as_bytes()).await,
-                Act::Silence => return std::future::pending().await,
-                Act::Refuse(status) | Act::RefuseOnce(status) => {
-                    let reply = format!(
-                        "HTTP/1.1 {status} No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    return socket.write_all(reply.as_bytes()).await;
-                }
-            }
-            let (last, size) = (file.len() - 1, file.len());
-            let length = match act {
-                Act::EndAfter(_) => String::new(),
-                Act::Shorten(_) => format!("Content-Length: {}\r\n", end - from),
-                _ => format!("Content-Length: {}\r\n", size - from),
-            };
-            let reply = format!(
-                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {from}-{last}/{size}\r\n{length}Connection: close\r\n\r\n",
-            );
-            socket.write_all(reply.as_bytes()).await?;
-            socket.write_all(&file[from..end]).await?;
-            if end < size && matches!(act, Act::StopAt(_)) {
-                std::future::pending::<()>().await;
-            }
-            Ok(())
-        }
-
-        fn set(&self, act: Act) {
-            *lock(&self.act) = act;
-        }
-
-        /// The number of requests since the last call.
-        fn requests(&self) -> usize {
-            std::mem::take(&mut *lock(&self.seen)).len()
-        }
-    }
-
-    /// An add-on that redirects to a file on one of the servers.
-    async fn addon(server: &Url) -> (Url, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/play?key=secret", listener.local_addr().unwrap());
-        let seen = Arc::<Mutex<Vec<String>>>::default();
-        let (log, server) = (seen.clone(), server.clone());
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut head = vec![0; 4096];
-                let n = socket.read(&mut head).await.unwrap();
-                let count = {
-                    let mut log = lock(&log);
-                    log.push(String::from_utf8_lossy(&head[..n]).to_lowercase());
-                    log.len()
-                };
-                let reply = format!(
-                    "HTTP/1.1 307 Moved\r\nLocation: {server}d/link{count}/film.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                let _ = socket.write_all(reply.as_bytes()).await;
-            }
-        });
-        (url.parse().unwrap(), seen)
-    }
-
-    fn file() -> Arc<Vec<u8>> {
-        Arc::new((0..200).collect())
-    }
-
-    fn debrid(servers: &[&Fake]) -> Arc<Debrid> {
-        let servers = servers.iter().map(|fake| fake.url.clone()).collect();
-        Arc::new(Debrid::new(servers, |url| url.path().starts_with("/d/")))
-    }
-
-    async fn get(relay: &Relay, from: usize) -> reqwest::Response {
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        client
-            .get(&relay.url)
-            .header("Range", format!("bytes={from}-"))
-            .header("User-Agent", "player")
-            .header("Cookie", "session=1")
-            .header("X-Private", "token")
-            .send()
-            .await
-            .unwrap()
-    }
-
-    async fn plays(relay: &Relay, from: usize) {
-        let reply = get(relay, from).await;
-        assert_eq!(reply.status(), 206);
-        assert_eq!(reply.bytes().await.unwrap(), file()[from..]);
-    }
-
-    const LATER: Act = Act::SendAfter(Duration::from_millis(80));
-
     #[tokio::test]
     async fn the_fastest_server_plays_without_asking_the_add_on_again() {
         let (slow, fast) = (
@@ -622,7 +464,7 @@ mod tests {
         let broken = Fake::new(Act::Refuse(503), file()).await;
         // The add-on chooses the broken server.
         let (url, asked) = addon(&broken.url).await;
-        let relay = Relay::with_servers(url, debrid(&[&slow, &fast])).unwrap();
+        let relay = Relay::with_servers(url, None, debrid(&[&slow, &fast])).unwrap();
         plays(&relay, 0).await;
         // The comparison also asks the server from the link.
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -643,7 +485,7 @@ mod tests {
                 Fake::new(LATER, file()).await,
             );
             let (url, _) = addon(&first.url).await;
-            let relay = Relay::with_servers(url, debrid(&[&first, &second])).unwrap();
+            let relay = Relay::with_servers(url, None, debrid(&[&first, &second])).unwrap();
             plays(&relay, 0).await;
             tokio::time::sleep(Duration::from_millis(150)).await;
             assert_eq!([&first, &second].map(Fake::requests), [1, 1]);
@@ -665,7 +507,7 @@ mod tests {
     async fn servers_never_see_private_headers() {
         let server = Fake::new(Act::Send, file()).await;
         let (url, asked) = addon(&server.url).await;
-        let relay = Relay::with_servers(url, debrid(&[])).unwrap();
+        let relay = Relay::with_servers(url, None, debrid(&[])).unwrap();
         plays(&relay, 30).await;
         let asked = lock(&asked).join("");
         assert!(asked.contains("cookie: session=1") && asked.contains("x-private: token"));
@@ -683,7 +525,7 @@ mod tests {
             Fake::new(LATER, file()).await,
         );
         let (url, asked) = addon(&first.url).await;
-        let relay = Relay::with_servers(url, debrid(&[&first, &second])).unwrap();
+        let relay = Relay::with_servers(url, None, debrid(&[&first, &second])).unwrap();
         plays(&relay, 0).await;
         first.set(Act::Refuse(404));
         second.set(Act::Refuse(404));
@@ -706,7 +548,7 @@ mod tests {
         let right = Fake::new(Act::Send, file()).await;
         let wrong = Fake::new(LATER, Arc::new(vec![7; 150])).await;
         let (url, _) = addon(&right.url).await;
-        let relay = Relay::with_servers(url, debrid(&[&right, &wrong])).unwrap();
+        let relay = Relay::with_servers(url, None, debrid(&[&right, &wrong])).unwrap();
         plays(&relay, 0).await;
         right.set(Act::Refuse(503));
         assert_eq!(get(&relay, 10).await.status(), 503);
@@ -719,7 +561,7 @@ mod tests {
             let first = Fake::new(Act::StopAt(60), file()).await;
             let second = Fake::new(LATER, file()).await;
             let (url, _) = addon(&first.url).await;
-            let relay = Relay::with_servers(url, debrid(&[&first, &second])).unwrap();
+            let relay = Relay::with_servers(url, None, debrid(&[&first, &second])).unwrap();
             let mut reply = get(&relay, 0).await;
             let mut data = Vec::new();
             let started = Instant::now();
@@ -746,7 +588,7 @@ mod tests {
         let first = Fake::new(Act::CloseAfter(40), file()).await;
         let second = Fake::new(LATER, file()).await;
         let (url, _) = addon(&first.url).await;
-        let relay = Relay::with_servers(url, debrid(&[&first, &second])).unwrap();
+        let relay = Relay::with_servers(url, None, debrid(&[&first, &second])).unwrap();
         assert!(get(&relay, 0).await.bytes().await.is_err());
         first.requests();
         plays(&relay, 40).await;
@@ -762,18 +604,22 @@ mod tests {
         );
         let servers = debrid(&[&a, &b]);
         let (url, _) = addon(&a.url).await;
-        plays(&Relay::with_servers(url, servers.clone()).unwrap(), 0).await;
+        plays(&Relay::with_servers(url, None, servers.clone()).unwrap(), 0).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         a.set(Act::Refuse(403));
         b.set(Act::Refuse(403));
         let own = Fake::new(Act::RefuseOnce(503), file()).await;
         let (url, asked) = addon(&own.url).await;
-        plays(&Relay::with_servers(url, servers).unwrap(), 0).await;
+        plays(&Relay::with_servers(url, None, servers).unwrap(), 0).await;
         assert_eq!(lock(&asked).len(), 1);
         // The same without a ranking.
         own.set(Act::RefuseOnce(503));
         let (url, asked) = addon(&own.url).await;
-        plays(&Relay::with_servers(url, debrid(&[&a, &b])).unwrap(), 0).await;
+        plays(
+            &Relay::with_servers(url, None, debrid(&[&a, &b])).unwrap(),
+            0,
+        )
+        .await;
         assert_eq!(lock(&asked).len(), 1);
     }
 
@@ -784,7 +630,8 @@ mod tests {
             fakes.push(Fake::new(Act::Send, file()).await);
         }
         let (url, _) = addon(&fakes[0].url).await;
-        let relay = Relay::with_servers(url, debrid(&fakes.iter().collect::<Vec<_>>())).unwrap();
+        let relay =
+            Relay::with_servers(url, None, debrid(&fakes.iter().collect::<Vec<_>>())).unwrap();
         plays(&relay, 0).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let healthy = relay_order(&relay, &fakes);
@@ -817,7 +664,7 @@ mod tests {
                 Fake::new(LATER, file()).await,
             );
             let (url, _) = addon(&first.url).await;
-            let relay = Relay::with_servers(url, debrid(&[&first, &second])).unwrap();
+            let relay = Relay::with_servers(url, None, debrid(&[&first, &second])).unwrap();
             plays(&relay, 0).await;
             tokio::time::sleep(Duration::from_millis(150)).await;
             first.set(Act::Raw(wrong));
@@ -833,7 +680,7 @@ mod tests {
             let right = Fake::new(Act::Send, file()).await;
             let wrong = Fake::new(Act::Send, Arc::new(vec![7; 150])).await;
             let (url, _) = addon(&right.url).await;
-            let relay = Relay::with_servers(url, debrid(&[&wrong])).unwrap();
+            let relay = Relay::with_servers(url, None, debrid(&[&wrong])).unwrap();
             let size = async |from| {
                 let reply = get(&relay, from).await;
                 let range = reply.headers()["Content-Range"].to_str().unwrap();
@@ -887,7 +734,8 @@ mod tests {
             server.url
         );
         addon.set(Act::Raw(Box::leak(redirect.into_boxed_str())));
-        let relay = Relay::with_servers(addon.url.join("play").unwrap(), debrid(&[])).unwrap();
+        let relay =
+            Relay::with_servers(addon.url.join("play").unwrap(), None, debrid(&[])).unwrap();
         plays(&relay, 0).await;
         server.set(Act::Refuse(404));
         addon.set(Act::Raw("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 60-64/65\r\nContent-Length: 5\r\nConnection: close\r\n\r\nother"));
@@ -905,7 +753,7 @@ mod tests {
         let server = Fake::new(page, file()).await;
         // A playlist would send mpv to this link with its private headers.
         let url = server.url.join("d/link/film.mkv").unwrap();
-        let relay = Relay::with_servers(url, debrid(&[])).unwrap();
+        let relay = Relay::with_servers(url, None, debrid(&[])).unwrap();
         assert_eq!(get(&relay, 0).await.status(), 502);
         server.set(Act::Send);
         plays(&relay, 0).await;
@@ -916,7 +764,11 @@ mod tests {
         let own = Fake::new(Act::Refuse(404), file()).await;
         let other = Fake::new(Act::RefuseOnce(503), file()).await;
         let (url, asked) = addon(&own.url).await;
-        plays(&Relay::with_servers(url, debrid(&[&other])).unwrap(), 0).await;
+        plays(
+            &Relay::with_servers(url, None, debrid(&[&other])).unwrap(),
+            0,
+        )
+        .await;
         assert_eq!(lock(&asked).len(), 1);
         assert_eq!([&own, &other].map(Fake::requests), [1, 2]);
     }
@@ -925,7 +777,7 @@ mod tests {
     async fn a_direct_link_never_receives_private_headers() {
         let server = Fake::new(Act::Refuse(404), file()).await;
         let url = server.url.join("d/link/film.mkv").unwrap();
-        let relay = Relay::with_servers(url, debrid(&[])).unwrap();
+        let relay = Relay::with_servers(url, None, debrid(&[])).unwrap();
         assert_eq!(get(&relay, 0).await.status(), 404);
         let seen = lock(&server.seen).join("");
         assert!(!seen.is_empty() && !seen.contains("session") && !seen.contains("token"));
@@ -941,7 +793,7 @@ mod tests {
         );
         let servers = debrid(&[&first, &second]);
         let (url, _) = addon(&first.url).await;
-        let relay = Relay::with_servers(url.clone(), servers.clone()).unwrap();
+        let relay = Relay::with_servers(url.clone(), None, servers.clone()).unwrap();
         let abandoned = tokio::time::timeout(CHECK_LIMIT / 3, get(&relay, 0)).await;
         assert!(abandoned.is_err());
         drop(relay);
@@ -949,7 +801,7 @@ mod tests {
         assert_eq!([&first, &second].map(Fake::requests), [1, 1]);
         first.set(LATER);
         second.set(Act::Send);
-        plays(&Relay::with_servers(url, servers).unwrap(), 0).await;
+        plays(&Relay::with_servers(url, None, servers).unwrap(), 0).await;
         assert_eq!([&first, &second].map(Fake::requests), [1, 1]);
     }
 
@@ -960,7 +812,7 @@ mod tests {
             Fake::new(LATER, file()).await,
         );
         let (url, _) = addon(&first.url).await;
-        let relay = Relay::with_servers(url, debrid(&[&first, &second])).unwrap();
+        let relay = Relay::with_servers(url, None, debrid(&[&first, &second])).unwrap();
         plays(&relay, 0).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         for _ in 0..5 {
@@ -1014,7 +866,7 @@ mod tests {
             let first = Fake::new(problem, film.clone()).await;
             let second = Fake::new(LATER, film).await;
             let (url, _) = addon(&first.url).await;
-            let relay = Relay::with_servers(url, debrid(&[&first, &second])).unwrap();
+            let relay = Relay::with_servers(url, None, debrid(&[&first, &second])).unwrap();
             (relay, first, second)
         });
         let player = Player::new(PlayerConfig {

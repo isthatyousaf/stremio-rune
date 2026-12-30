@@ -154,7 +154,7 @@ pub(crate) fn web(url: &Url) -> bool {
 
 /// Remote videos play through the relay, which repeats failed requests. Stremio
 /// Service answers on this computer. mpv must open a playlist itself.
-fn relay(url: &Url, service: &Url) -> Option<Relay> {
+fn relay(url: &Url, size: Option<u64>, service: &Url) -> Option<Relay> {
     let playlist = url.path().rsplit_once('.').is_some_and(|(_, extension)| {
         ["m3u8", "m3u", "mpd"]
             .iter()
@@ -164,7 +164,7 @@ fn relay(url: &Url, service: &Url) -> Option<Relay> {
         return None;
     }
     let _runtime = IO.enter();
-    Relay::for_player(url.clone()).ok()
+    Relay::for_player(url.clone(), size).ok()
 }
 
 /// Memory for the video after the current position. 1 GiB holds over two
@@ -865,7 +865,8 @@ impl State {
             let _ = player.set_volume(choice.volume);
             let _ = player.set_muted(choice.muted);
         }
-        let relay = relay(&url, &settings.streaming_server_url);
+        let size = selected.stream.behavior_hints.video_size;
+        let relay = relay(&url, size, &settings.streaming_server_url);
         if player
             .open(
                 relay.as_ref().map_or(url.as_str(), |r| r.url.as_str()),
