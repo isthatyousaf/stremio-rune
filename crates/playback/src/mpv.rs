@@ -82,16 +82,11 @@ impl Mpv {
         check(unsafe { ffi::mpv_request_log_messages(self.0, c"warn".as_ptr()) })
     }
 
-    pub fn load_position(&self, seconds: f64) -> Result<(), Error> {
-        let position = cstring(&seconds.to_string())?;
+    /// Set a number synchronously while the on_load hook holds the file.
+    pub fn load_number(&self, name: &CStr, value: impl ToString) -> Result<(), Error> {
+        let value = cstring(&value.to_string())?;
         // SAFETY: both strings are valid during this synchronous hook call.
-        check(unsafe {
-            ffi::mpv_set_property_string(
-                self.0,
-                c"file-local-options/start".as_ptr(),
-                position.as_ptr(),
-            )
-        })
+        check(unsafe { ffi::mpv_set_property_string(self.0, name.as_ptr(), value.as_ptr()) })
     }
 
     /// Unload the current entry without discarding any.

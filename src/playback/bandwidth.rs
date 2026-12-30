@@ -37,9 +37,52 @@ impl Bandwidth {
     }
 }
 
+/// Playback that waits this long needs a faster server.
+const PATIENCE: Duration = Duration::from_secs(4);
+
+/// Tells when playback has waited too long for data.
+#[derive(Default)]
+pub(crate) struct Starvation {
+    since: Option<Instant>,
+}
+
+impl Starvation {
+    /// The time that is left, or zero at the moment to act. The next wait then
+    /// starts from there. None while playback does not wait.
+    pub fn check(&mut self, waiting: bool, now: Instant) -> Option<Duration> {
+        if !waiting {
+            self.since = None;
+            return None;
+        }
+        let since = *self.since.get_or_insert(now);
+        let left = PATIENCE.saturating_sub(now.saturating_duration_since(since));
+        if left.is_zero() {
+            self.since = Some(now);
+        }
+        Some(left)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_starves_after_four_seconds_without_a_break() {
+        let start = Instant::now();
+        let mut starvation = Starvation::default();
+        let mut at = |seconds, waiting| {
+            let left = starvation.check(waiting, start + Duration::from_secs(seconds));
+            left.map(|left| left.as_secs())
+        };
+        assert_eq!(at(0, true), Some(4));
+        assert_eq!(at(3, true), Some(1));
+        assert_eq!(at(3, false), None);
+        assert_eq!(at(5, true), Some(4));
+        assert_eq!(at(9, true), Some(0));
+        assert_eq!(at(10, true), Some(3));
+        assert_eq!(at(13, true), Some(0));
+    }
 
     #[test]
     fn the_speed_follows_recent_traffic_and_falls_to_zero() {

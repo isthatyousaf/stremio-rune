@@ -109,6 +109,7 @@ pub(crate) struct Playing {
     captions: subtitles::Captions,
     relay: Option<Relay>,
     bandwidth: bandwidth::Bandwidth,
+    starvation: bandwidth::Starvation,
 }
 
 struct SpeedHold {
@@ -164,6 +165,25 @@ fn relay(url: &Url, service: &Url) -> Option<Relay> {
     }
     let _runtime = IO.enter();
     Relay::for_player(url.clone()).ok()
+}
+
+/// Memory for the video after the current position. 1 GiB holds over two
+/// minutes of a very large film, so a short server problem stays unnoticed.
+fn read_ahead(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let free = line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? * 1024;
+    Some((free / 4).min(1 << 30))
+}
+
+#[cfg(test)]
+#[test]
+fn the_buffer_never_takes_more_than_a_quarter_of_the_free_memory() {
+    let info = |free: u64| format!("MemTotal: 99 kB\nMemAvailable:   {free} kB\nBuffers: 1 kB\n");
+    assert_eq!(read_ahead(&info(256 << 10)), Some(64 << 20));
+    assert_eq!(read_ahead(&info(24 << 20)), Some(1 << 30));
+    assert_eq!(read_ahead("MemTotal: 99 kB\n"), None);
 }
 
 fn magnet(url: &Url) -> Option<StreamSource> {
@@ -329,6 +349,36 @@ impl Clock {
 impl Engine {
     fn player(&self, action: ActionPlayer) {
         self.send(Field::Player, Action::Player(action));
+    }
+}
+
+/// Playback on this computer wants to continue and waits for data. A start or a
+/// seek also waits, but that says nothing about the speed of the server.
+fn starves(state: &PlaybackState, casting: bool) -> bool {
+    state.buffering && !(state.paused || state.loading || state.seeking || state.idle || casting)
+}
+
+#[cfg(test)]
+#[test]
+fn only_playback_that_wants_to_continue_starves() {
+    let waiting = PlaybackState {
+        idle: false,
+        buffering: true,
+        ..Default::default()
+    };
+    assert!(starves(&waiting, false));
+    assert!(!starves(&waiting, true));
+    let changes: [fn(&mut PlaybackState); 5] = [
+        |s| s.buffering = false,
+        |s| s.paused = true,
+        |s| s.loading = true,
+        |s| s.seeking = true,
+        |s| s.idle = true,
+    ];
+    for change in changes {
+        let mut state = waiting.clone();
+        change(&mut state);
+        assert!(!starves(&state, false), "{state:?}");
     }
 }
 
@@ -823,6 +873,9 @@ impl State {
                     headers,
                     start_position,
                     paused: transferring,
+                    read_ahead: relay
+                        .as_ref()
+                        .and_then(|_| read_ahead(&std::fs::read_to_string("/proc/meminfo").ok()?)),
                 },
             )
             .is_err()
@@ -897,6 +950,7 @@ impl State {
             captions: Default::default(),
             relay,
             bandwidth: Default::default(),
+            starvation: Default::default(),
         });
         if let Some(remote) = receiver {
             self.cast_continue(remote, start_position.unwrap_or_default());
@@ -1147,6 +1201,15 @@ impl State {
                 );
             }
             tx.wake_after(p.stats_due.saturating_duration_since(now));
+        }
+        if let Some(relay) = &p.relay {
+            let starves = starves(&p.state, p.cast.remote.is_some());
+            if let Some(wait) = p.starvation.check(starves, Instant::now()) {
+                if wait.is_zero() {
+                    relay.switch_server();
+                }
+                tx.wake_after(wait.max(Duration::from_millis(100)));
+            }
         }
         if let Some(received) = p.relay.as_ref().and_then(Relay::received) {
             let next = p.bandwidth.sample(Instant::now(), received);

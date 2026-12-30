@@ -367,3 +367,29 @@ fn a_playlist_entry_that_never_opens_does_not_start_the_next_one() {
     h.wait("the same entry", |s, f| !s.loading && f.is_some());
     assert_eq!(server.next.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn the_buffer_grows_to_the_requested_size() {
+    let ahead = |bytes| {
+        let server = Server::new(0, 0);
+        let h = Harness::new((160, 120));
+        h.player
+            .open(
+                &server.url,
+                &OpenOptions {
+                    paused: true,
+                    read_ahead: Some(bytes),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        h.wait("buffer", |s, _| s.buffered_until.is_some_and(|t| t > 2.));
+        thread::sleep(Duration::from_millis(1500));
+        h.player.state().buffered_until.unwrap()
+    };
+    // One second of this video is 1.15 MB.
+    let small = ahead(8 << 20);
+    assert!((4. ..12.).contains(&small), "buffered {small} s");
+    let large = ahead(24 << 20);
+    assert!((16. ..30.).contains(&large), "buffered {large} s");
+}

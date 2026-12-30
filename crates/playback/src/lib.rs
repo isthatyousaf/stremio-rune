@@ -94,6 +94,9 @@ pub struct OpenOptions {
     pub start_position: Option<f64>,
     /// Start paused.
     pub paused: bool,
+    /// Memory for data after the current position, in bytes. mpv fills it as
+    /// fast as the source allows. `None` keeps mpv's default.
+    pub read_ahead: Option<u64>,
 }
 
 impl fmt::Debug for OpenOptions {
@@ -103,6 +106,7 @@ impl fmt::Debug for OpenOptions {
             .field("header_names", &names)
             .field("start_position", &self.start_position)
             .field("paused", &self.paused)
+            .field("read_ahead", &self.read_ahead)
             .finish()
     }
 }
@@ -654,7 +658,7 @@ impl Player {
             st.error = None;
         }
         self.shared().render.clear();
-        batch.open(mpv, source, start, headers)?;
+        batch.open(mpv, source, start, headers, options.read_ahead)?;
         batch.paused = options.paused;
         if !options.paused {
             mpv.set_string("pause", "no")?;

@@ -568,6 +568,7 @@ fn dash_in_playlist(entry: &str, expected_requests: usize) {
                 headers: vec![("X-Rune-Test".into(), "playlist".into())],
                 paused: true,
                 start_position: Some(8.),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -665,6 +666,7 @@ fn dash_fallback_preserves_pause_resume_position_and_seek() {
                 paused: true,
                 start_position: Some(8.),
                 headers: vec![("X-Rune-Test".into(), "dash".into())],
+                ..Default::default()
             },
         )
         .unwrap();

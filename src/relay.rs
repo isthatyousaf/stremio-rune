@@ -6,8 +6,10 @@
 //! It repeats a request that failed for a temporary reason. mpv never does:
 //! it reports a failed first request as a broken video, and a later one as the
 //! end of the file.
+mod debrid;
+
 use data_encoding::HEXLOWER;
-use futures::{StreamExt, TryStreamExt, stream, stream::FuturesUnordered};
+use futures::{StreamExt, stream, stream::FuturesUnordered};
 use http::{
     Method, Request, Response, StatusCode,
     header::{self, HeaderMap, HeaderValue},
@@ -26,18 +28,21 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
 use tokio::{
     net::{TcpListener, UdpSocket},
+    sync::Notify,
     task::{JoinHandle, JoinSet},
     time::Instant,
 };
 use tower_http::services::ServeFile;
 use tower_service::Service;
 use url::Url;
+
+use debrid::{Ask, Debrid};
 
 type Body = UnsyncBoxBody<Bytes, io::Error>;
 
@@ -68,6 +73,16 @@ const PATIENCE: Duration = if cfg!(test) {
     Duration::from_secs(55)
 };
 
+/// Real-Debrid has other servers with the same file. Leave one that stops
+/// sending in the middle.
+const STALL: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(6)
+};
+/// Changing the server does not help on a slow connection.
+const MAX_SWITCHES: u32 = 3;
+
 pub(crate) enum Source {
     File(PathBuf),
     /// For a receiver: send only these headers and never follow a redirect.
@@ -93,17 +108,24 @@ struct Session {
     real_debrid: AtomicBool,
     /// mpv loads a playlist and its segments without the relay.
     bypassed: AtomicBool,
+    /// Where an add-on's link leads on Real-Debrid, and the size of the file.
+    link: Mutex<Option<Url>>,
+    size: Arc<Mutex<Option<u64>>>,
+    /// Downloads from Real-Debrid that run now.
+    downloads: AtomicU32,
+    switch: Notify,
+    switches: AtomicU32,
 }
 
-impl Session {
-    fn failure(&self) -> std::sync::MutexGuard<'_, Option<Failure>> {
-        self.failure.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) struct Relay {
     pub url: String,
     session: Arc<Session>,
+    #[cfg(test)]
+    debrid: Arc<Debrid>,
     task: JoinHandle<()>,
 }
 
@@ -122,23 +144,39 @@ impl Relay {
         })
         .await?;
         socket.connect(receiver).await?;
-        Self::listen(socket.local_addr()?.ip(), receiver.ip(), source)
+        let debrid = debrid::SHARED.clone();
+        Self::listen(socket.local_addr()?.ip(), receiver.ip(), source, debrid)
     }
 
     /// Serves mpv in this process. Call it inside the runtime.
     pub fn for_player(url: Url) -> io::Result<Self> {
+        Self::with_servers(url, debrid::SHARED.clone())
+    }
+
+    fn with_servers(url: Url, debrid: Arc<Debrid>) -> io::Result<Self> {
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        Self::listen(loopback, loopback, Source::Player(url))
+        Self::listen(loopback, loopback, Source::Player(url), debrid)
+    }
+
+    /// The video arrives too slowly. Continue from another Real-Debrid server.
+    /// mpv repeats a request that breaks off, from the next missing byte.
+    pub fn switch_server(&self) {
+        let session = &self.session;
+        if session.downloads.load(Relaxed) > 0
+            && session.switches.fetch_add(1, Relaxed) < MAX_SWITCHES
+        {
+            session.switch.notify_waiters();
+        }
     }
 
     /// mpv can still read other parts of the file after the failure that ended
     /// playback, so a later success does not clear it.
     pub fn failure(&self) -> Option<Failure> {
-        *self.session.failure()
+        *lock(&self.session.failure)
     }
 
     pub fn forget_failure(&self) {
-        *self.session.failure() = None;
+        *lock(&self.session.failure) = None;
     }
 
     /// Bytes received so far. None if the video does not pass through here.
@@ -150,7 +188,12 @@ impl Relay {
         self.session.real_debrid.load(Relaxed)
     }
 
-    fn listen(address: IpAddr, client: IpAddr, source: Source) -> io::Result<Self> {
+    fn listen(
+        address: IpAddr,
+        client: IpAddr,
+        source: Source,
+        debrid: Arc<Debrid>,
+    ) -> io::Result<Self> {
         let listener = std::net::TcpListener::bind(SocketAddr::new(address, 0))?;
         listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(listener)?;
@@ -163,9 +206,16 @@ impl Relay {
             path,
             source,
             session: session.clone(),
+            debrid: debrid.clone(),
         });
         let task = tokio::spawn(serve(listener, client, service));
-        Ok(Self { url, session, task })
+        Ok(Self {
+            url,
+            session,
+            #[cfg(test)]
+            debrid,
+            task,
+        })
     }
 }
 
@@ -192,6 +242,7 @@ struct ServiceState {
     path: String,
     source: Source,
     session: Arc<Session>,
+    debrid: Arc<Debrid>,
 }
 
 async fn serve(listener: TcpListener, receiver: IpAddr, service: Arc<ServiceState>) {
@@ -238,8 +289,9 @@ async fn serve_request(
                 if let Some(range) = req.headers().get(header::RANGE) {
                     headers.insert(header::RANGE, range.clone());
                 }
-                match fetch(&RECEIVER, req.method(), url, &headers).await {
-                    Ok(reply) => forward(reply, None, &service.session),
+                let deadline = Instant::now() + PATIENCE;
+                match fetch(&RECEIVER, req.method(), url, &headers, |_| false, deadline).await {
+                    Ok(reply) => service.forward(reply, None, None),
                     Err(failure) => failure.response(),
                 }
             }
@@ -248,11 +300,10 @@ async fn serve_request(
                 for name in [header::HOST, header::CONNECTION, header::ACCEPT_ENCODING] {
                     headers.remove(name);
                 }
-                let reply = fetch(&PLAYER, req.method(), url, &headers).await;
-                match reply {
-                    Ok(reply) => forward(reply, Some(url), &service.session),
+                match service.play(url, req.method(), &headers).await {
+                    Ok((reply, server)) => service.forward(reply, Some(url), server),
                     Err(failure) => {
-                        *service.session.failure() = Some(failure);
+                        *lock(&service.session.failure) = Some(failure);
                         failure.response()
                     }
                 }
@@ -278,6 +329,12 @@ async fn serve_request(
 }
 
 impl Failure {
+    /// A Real-Debrid server without a usable reply.
+    const NO_REPLY: Self = Self {
+        status: None,
+        real_debrid: true,
+    };
+
     fn response(self) -> Response<Body> {
         empty(self.status.unwrap_or(StatusCode::BAD_GATEWAY))
     }
@@ -308,17 +365,66 @@ fn real_debrid(url: &Url) -> bool {
 /// A successful reply and the start of its body.
 type Reply = (reqwest::Response, Option<Bytes>);
 
+/// The part of the file that a reply promises.
+struct Extent {
+    start: u64,
+    length: Option<u64>,
+    /// The size of the whole file.
+    size: Option<u64>,
+    /// Whether the headers agree on the length.
+    consistent: bool,
+}
+
+impl Extent {
+    /// None if the range is not readable.
+    fn of(reply: &reqwest::Response) -> Option<Self> {
+        // reqwest's own value shrinks while the body is read.
+        let text = |name| reply.headers().get(name)?.to_str().ok();
+        let sent = text(header::CONTENT_LENGTH).and_then(|length| length.parse().ok());
+        let Some(range) = text(header::CONTENT_RANGE) else {
+            return Some(Self {
+                start: 0,
+                length: sent,
+                size: sent,
+                consistent: true,
+            });
+        };
+        let (range, size) = range.strip_prefix("bytes ")?.split_once('/')?;
+        let (start, end) = range.split_once('-')?;
+        let start = start.parse().ok()?;
+        let length = (end.parse::<u64>().ok()? + 1).checked_sub(start)?;
+        Some(Self {
+            start,
+            length: Some(length),
+            size: size.parse().ok(),
+            consistent: sent.is_none_or(|sent| sent == length),
+        })
+    }
+}
+
+/// Where a redirect that the client did not follow leads.
+fn location(reply: &reqwest::Response) -> Option<Url> {
+    if !reply.status().is_redirection() {
+        return None;
+    }
+    let target = reply.headers().get(header::LOCATION)?.to_str().ok()?;
+    reply.url().join(target).ok()
+}
+
+/// A redirect to an address that `stop` selects is a successful reply.
 async fn attempt(
     request: reqwest::RequestBuilder,
     url: &Url,
-    delay: Duration,
+    stop: fn(&Url) -> bool,
 ) -> Result<Reply, Failure> {
-    tokio::time::sleep(delay).await;
     let no_reply = |error: reqwest::Error| Failure {
         status: None,
         real_debrid: real_debrid(error.url().unwrap_or(url)),
     };
     let mut reply = request.send().await.map_err(no_reply)?;
+    if location(&reply).is_some_and(|target| stop(&target)) {
+        return Ok((reply, None));
+    }
     if !reply.status().is_success() {
         return Err(Failure {
             status: Some(reply.status()),
@@ -336,14 +442,18 @@ async fn fetch(
     method: &Method,
     url: &Url,
     headers: &HeaderMap,
+    stop: fn(&Url) -> bool,
+    deadline: Instant,
 ) -> Result<Reply, Failure> {
     let start = |delay| {
         let request = client
             .request(method.clone(), url.clone())
             .headers(headers.clone());
-        attempt(request, url, delay)
+        async move {
+            tokio::time::sleep(delay).await;
+            attempt(request, url, stop).await
+        }
     };
-    let deadline = Instant::now() + PATIENCE;
     let mut last = Failure {
         status: None,
         real_debrid: real_debrid(url),
@@ -401,48 +511,188 @@ fn direct(original: &Url) -> Response<Body> {
     response
 }
 
-fn forward(
-    (reply, first): Reply,
-    original: Option<&Url>,
-    session: &Arc<Session>,
-) -> Response<Body> {
-    let mut response = Response::builder().status(reply.status());
-    for (name, value) in reply.headers() {
-        if [
-            header::ACCEPT_RANGES,
-            header::CONTENT_RANGE,
-            header::CONTENT_LENGTH,
-            header::CONTENT_TYPE,
-        ]
-        .contains(name)
-            || name.as_str().starts_with("icy-")
-        {
-            response = response.header(name, value);
+/// The body of a reply on its way to the player.
+struct Download {
+    reply: reqwest::Response,
+    first: Option<Bytes>,
+    service: Arc<ServiceState>,
+    /// The Real-Debrid server. Another one can continue this download.
+    server: Option<Url>,
+    /// What the server still has to send, if it told so.
+    missing: Option<u64>,
+}
+
+impl Download {
+    fn new((reply, first): Reply, service: Arc<ServiceState>, server: Option<Url>) -> Self {
+        if server.is_some() {
+            service.session.downloads.fetch_add(1, Relaxed);
+        }
+        let missing = Extent::of(&reply)
+            .and_then(|extent| extent.length)
+            .filter(|_| server.is_some());
+        Self {
+            missing,
+            reply,
+            first,
+            service,
+            server,
         }
     }
-    let from_start = reply
-        .headers()
-        .get(header::CONTENT_RANGE)
-        .is_none_or(|range| range.as_bytes().starts_with(b"bytes 0-"));
-    if let Some(original) = original
-        && from_start
-        && first.as_deref().is_some_and(playlist)
-    {
-        session.bypassed.store(true, Relaxed);
-        return direct(original);
-    }
-    session.real_debrid.store(real_debrid(reply.url()), Relaxed);
-    let session = session.clone();
-    let body = stream::iter(first.map(Ok))
-        .chain(reply.bytes_stream())
-        .inspect_ok(move |data| {
+
+    async fn next(mut self) -> Option<(io::Result<Frame<Bytes>>, Self)> {
+        let session = &self.service.session;
+        let replaceable = self.server.is_some();
+        let data = if let Some(first) = self.first.take() {
+            Ok(Some(first))
+        } else {
+            tokio::select! {
+                data = self.reply.chunk() => data.map_err(|_| "media read failed"),
+                () = tokio::time::sleep(STALL), if replaceable => Err("the server stopped sending"),
+                () = session.switch.notified(), if replaceable => Err("the server is too slow"),
+            }
+        };
+        // A body without a length can end early and still look complete.
+        let data = match data {
+            Ok(None) if self.missing.is_some_and(|bytes| bytes > 0) => {
+                Err("the video is incomplete")
+            }
+            data => data,
+        };
+        if let (Ok(Some(data)), Some(missing)) = (&data, &mut self.missing) {
+            *missing = missing.saturating_sub(data.len() as u64);
+        }
+        // mpv asks for the rest. That request must find another server.
+        if data.is_err() {
+            if let Some(server) = &self.server {
+                self.service.debrid.demote(server);
+            }
+            // hyper drops what it has not written yet when a body fails. Let
+            // it send the start of the reply, or mpv gives up on the video.
+            tokio::task::yield_now().await;
+        }
+        let frame = data.map_err(io::Error::other).transpose()?.map(|data| {
             session.received.fetch_add(data.len() as u64, Relaxed);
-        })
-        .map_ok(Frame::data)
-        .map_err(|_| io::Error::other("media read failed"));
-    response
-        .body(BodyExt::boxed_unsync(StreamBody::new(body)))
-        .unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY))
+            Frame::data(data)
+        });
+        Some((frame, self))
+    }
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if self.server.is_some() {
+            self.service.session.downloads.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+impl ServiceState {
+    /// Finds the file on Real-Debrid once. Later requests go to its servers
+    /// without asking the add-on again.
+    async fn play(
+        &self,
+        url: &Url,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> Result<(Reply, Option<Url>), Failure> {
+        let (session, debrid) = (&self.session, &self.debrid);
+        let deadline = Instant::now() + PATIENCE;
+        // The servers need no cookies or other headers of the add-on.
+        let mut plain = HeaderMap::new();
+        for name in [header::RANGE, header::USER_AGENT, header::ACCEPT] {
+            if let Some(value) = headers.get(&name) {
+                plain.insert(name, value.clone());
+            }
+        }
+        let ask = |link| Ask {
+            link,
+            method: method.clone(),
+            headers: plain.clone(),
+            size: session.size.clone(),
+        };
+        let known = lock(&session.link).clone();
+        let mut link = known.or_else(|| (debrid.owns)(url).then(|| url.clone()));
+        loop {
+            let resolved = link.is_none();
+            let file = if let Some(link) = link.take() {
+                link
+            } else {
+                let reply = fetch(
+                    &debrid.resolver,
+                    method,
+                    url,
+                    headers,
+                    debrid.owns,
+                    deadline,
+                )
+                .await?;
+                let Some(link) = location(&reply.0) else {
+                    // The add-on can change to another host in the middle.
+                    let continues = lock(&session.size).is_some();
+                    let ask = ask(url.clone());
+                    if continues && ask.accept(&reply).is_err() {
+                        return Err(Failure {
+                            status: None,
+                            real_debrid: false,
+                        });
+                    }
+                    return Ok((reply, None));
+                };
+                *lock(&session.link) = Some(link.clone());
+                link
+            };
+            match debrid.fetch(&ask(file), deadline).await {
+                Ok((reply, server)) => return Ok((reply, Some(server))),
+                // The link can expire. The add-on knows a new one. A link
+                // without an add-on must not get its private headers.
+                Err(_) if !resolved && !(debrid.owns)(url) && Instant::now() < deadline => {
+                    *lock(&session.link) = None;
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
+    }
+
+    fn forward(
+        self: &Arc<Self>,
+        (reply, first): Reply,
+        original: Option<&Url>,
+        server: Option<Url>,
+    ) -> Response<Body> {
+        let session = &self.session;
+        let mut response = Response::builder().status(reply.status());
+        for (name, value) in reply.headers() {
+            if [
+                header::ACCEPT_RANGES,
+                header::CONTENT_RANGE,
+                header::CONTENT_LENGTH,
+                header::CONTENT_TYPE,
+            ]
+            .contains(name)
+                || name.as_str().starts_with("icy-")
+            {
+                response = response.header(name, value);
+            }
+        }
+        let from_start = Extent::of(&reply).is_none_or(|extent| extent.start == 0);
+        // Real-Debrid has no playlists, and must not get private headers.
+        if let Some(original) = original
+            && server.is_none()
+            && from_start
+            && first.as_deref().is_some_and(playlist)
+        {
+            session.bypassed.store(true, Relaxed);
+            return direct(original);
+        }
+        session.real_debrid.store(real_debrid(reply.url()), Relaxed);
+        let download = Download::new((reply, first), self.clone(), server);
+        response
+            .body(BodyExt::boxed_unsync(StreamBody::new(stream::unfold(
+                download,
+                Download::next,
+            ))))
+            .unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY))
+    }
 }
 
 #[cfg(test)]
@@ -596,6 +846,15 @@ mod tests {
             assert!(failure(StatusCode::SERVICE_UNAVAILABLE).temporary());
             assert!(!failure(StatusCode::NOT_FOUND).temporary());
         }
+    }
+
+    #[tokio::test]
+    async fn a_part_of_unknown_size_is_no_playlist() {
+        let part = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/*\r\nContent-Length: 4\r\nConnection: close\r\n\r\n#DAT";
+        let (url, _) = upstream(vec![part]).await;
+        let (reply, _relay) = play(&url).await;
+        assert_eq!(reply.status(), 206);
+        assert_eq!(reply.bytes().await.unwrap(), b"#DAT"[..]);
     }
 
     #[tokio::test]
@@ -765,6 +1024,7 @@ mod tests {
                     headers: vec![("Cookie".into(), "session=1".into())],
                     start_position: Some(1.5),
                     paused: true,
+                    ..Default::default()
                 },
             )
             .unwrap();

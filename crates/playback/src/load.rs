@@ -14,6 +14,7 @@ pub(super) struct Transport {
     selection: Selection,
     remote: bool,
     headers: Vec<String>,
+    read_ahead: Option<u64>,
     /// The requested position, until the video has loaded.
     pub start: Option<f64>,
     playlist_index: Option<usize>,
@@ -54,6 +55,7 @@ impl Transport {
             selection: Selection::Stopped,
             remote: false,
             headers: Vec::new(),
+            read_ahead: None,
             start: None,
             playlist_index: None,
             retry_unknown: false,
@@ -65,6 +67,7 @@ impl Transport {
     pub fn cancel(&mut self) {
         self.selection = Selection::Stopped;
         self.headers.clear();
+        self.read_ahead = None;
         self.start = None;
         self.playlist_index = None;
         self.retry_unknown = false;
@@ -77,6 +80,7 @@ impl Transport {
         source: &str,
         start: Option<f64>,
         headers: Vec<String>,
+        read_ahead: Option<u64>,
     ) -> Result<(), Error> {
         self.cancel();
         self.serial = self.serial.wrapping_add(1).max(FIRST_LOAD);
@@ -85,6 +89,7 @@ impl Transport {
         self.selection = Selection::AwaitingReply;
         self.remote = is_network(source);
         self.headers = headers;
+        self.read_ahead = read_ahead;
         Ok(())
     }
 
@@ -140,7 +145,10 @@ impl Transport {
         // An M3U expansion drops loadfile's options. Carry the position
         // through redirects and format retries until actual media loads.
         if let Some(start) = self.start {
-            mpv.load_position(start)?;
+            mpv.load_number(c"file-local-options/start", start)?;
+        }
+        if let Some(bytes) = self.read_ahead {
+            mpv.load_number(c"file-local-options/demuxer-max-bytes", bytes)?;
         }
         if !self.headers.is_empty() {
             let headers: Vec<_> = self.headers.iter().map(String::as_str).collect();

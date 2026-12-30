@@ -98,6 +98,10 @@ HDR requires Wayland color management and a window that accepts linear HDR frame
 
 Local files and ordinary HTTP streams play directly. Rune repeats a request for a remote video up to six times if the server does not respond or reports a temporary error. That includes HTTP 400 from Real-Debrid, which it sends for valid requests. If the connection is lost for good, playback stops with an error. The next episode does not start, and **Retry** continues from the same position. Web-only players open in the browser. **Open on YouTube** opens the watch page if Stremio Service cannot play a trailer.
 
+A video from Real-Debrid can come from any of its download servers. Rune sends the first request to the server in the add-on’s link and to ten others, and plays from the one that answers first. It compares them again after 30 minutes. A server that fails, stays silent for 2.5 seconds, stops sending or is too slow for the video gives way to the next one. An error page, an incomplete reply, and a reply for another position or with another file size count as failures. Real-Debrid does not document that its servers are interchangeable. If the others stop working, Rune uses the one in the link. These servers never receive an add-on’s private headers.
+
+Remote videos load ahead into memory, up to 1 GiB and no more than a quarter of the free memory. At 60 Mbit/s that is over two minutes.
+
 By default Rune checks `127.0.0.1:11470` before starting its bundled service on demand. **Settings → Streaming** selects another server. Torrents can upload data to peers during playback or download.
 
 **Downloads** depends on account permissions. Direct downloads use the `Stremio` folder in the desktop Downloads directory. Resume requires the same final URL, strong entity tag, and file size. A mismatch restarts the transfer. Private headers require a fresh **Download** action after restart.
