@@ -1,4 +1,5 @@
 //! The player owns the mpv instance, Core playback selection and the last visible frame together.
+mod bandwidth;
 mod external;
 mod identity;
 mod output;
@@ -30,7 +31,7 @@ use url::Url;
 use crate::casting::{Casting, Control, Panel};
 use crate::{
     Page, State,
-    engine::{Engine, Field, IO},
+    engine::{Engine, Field, IO, Models},
     relay::Relay,
 };
 
@@ -107,6 +108,7 @@ pub(crate) struct Playing {
     seeking_to: Option<(f64, Instant)>,
     captions: subtitles::Captions,
     relay: Option<Relay>,
+    bandwidth: bandwidth::Bandwidth,
 }
 
 struct SpeedHold {
@@ -481,6 +483,29 @@ impl Playing {
             audio: selected(rune_playback::TrackKind::Audio),
             subtitle: selected(rune_playback::TrackKind::Subtitle),
         })
+    }
+
+    /// The episode, or the title of anything else.
+    pub fn heading(&self, model: &Models) -> String {
+        let episode = || {
+            let id = &self.selection.stream_request.as_ref()?.path.id;
+            let meta = model.player.meta_item.as_ref()?.content.as_ref()?.ready()?;
+            let video = meta.videos.iter().find(|video| &video.id == id)?;
+            let series = video.series_info.as_ref()?;
+            let number = format!("S{}E{}", series.season, series.episode);
+            Some(match video.title.trim() {
+                "" => number,
+                title => format!("{number} · {title}"),
+            })
+        };
+        episode().unwrap_or_else(|| self.title.clone())
+    }
+
+    /// The download speed in bytes per second and whether Real-Debrid sends
+    /// the video. The outer None means that it cannot be measured.
+    pub fn download(&self) -> Option<(Option<u64>, bool)> {
+        let relay = self.relay.as_ref().filter(|r| r.received().is_some())?;
+        Some((self.bandwidth.rate(), relay.real_debrid()))
     }
 
     pub fn load_error(&self) -> Option<String> {
@@ -871,6 +896,7 @@ impl State {
             seeking_to: None,
             captions: Default::default(),
             relay,
+            bandwidth: Default::default(),
         });
         if let Some(remote) = receiver {
             self.cast_continue(remote, start_position.unwrap_or_default());
@@ -1121,6 +1147,13 @@ impl State {
                 );
             }
             tx.wake_after(p.stats_due.saturating_duration_since(now));
+        }
+        if let Some(received) = p.relay.as_ref().and_then(Relay::received) {
+            let next = p.bandwidth.sample(Instant::now(), received);
+            if p.info == Some(InfoPanel::Playback) {
+                changed |= next == Duration::from_secs(1);
+                tx.wake_after(next);
+            }
         }
         if let Some(last) = p.volume_changed {
             let delay = Duration::from_millis(900).saturating_sub(last.elapsed());

@@ -24,7 +24,10 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use tokio::{
@@ -81,9 +84,26 @@ pub(crate) struct Failure {
     pub real_debrid: bool,
 }
 
+/// What the relay learned about the player's requests.
+#[derive(Default)]
+struct Session {
+    failure: Mutex<Option<Failure>>,
+    /// Video data that arrived from the server.
+    received: AtomicU64,
+    real_debrid: AtomicBool,
+    /// mpv loads a playlist and its segments without the relay.
+    bypassed: AtomicBool,
+}
+
+impl Session {
+    fn failure(&self) -> std::sync::MutexGuard<'_, Option<Failure>> {
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 pub(crate) struct Relay {
     pub url: String,
-    failure: Arc<Mutex<Option<Failure>>>,
+    session: Arc<Session>,
     task: JoinHandle<()>,
 }
 
@@ -114,11 +134,20 @@ impl Relay {
     /// mpv can still read other parts of the file after the failure that ended
     /// playback, so a later success does not clear it.
     pub fn failure(&self) -> Option<Failure> {
-        *lock(&self.failure)
+        *self.session.failure()
     }
 
     pub fn forget_failure(&self) {
-        *lock(&self.failure) = None;
+        *self.session.failure() = None;
+    }
+
+    /// Bytes received so far. None if the video does not pass through here.
+    pub fn received(&self) -> Option<u64> {
+        (!self.session.bypassed.load(Relaxed)).then(|| self.session.received.load(Relaxed))
+    }
+
+    pub fn real_debrid(&self) -> bool {
+        self.session.real_debrid.load(Relaxed)
     }
 
     fn listen(address: IpAddr, client: IpAddr, source: Source) -> io::Result<Self> {
@@ -129,14 +158,14 @@ impl Relay {
         getrandom::fill(&mut token).map_err(|_| io::Error::other("session unavailable"))?;
         let path = format!("/{}", HEXLOWER.encode(&token));
         let url = format!("http://{}{path}", listener.local_addr()?);
-        let failure = Arc::<Mutex<Option<Failure>>>::default();
+        let session = Arc::<Session>::default();
         let service = Arc::new(ServiceState {
             path,
             source,
-            failure: failure.clone(),
+            session: session.clone(),
         });
         let task = tokio::spawn(serve(listener, client, service));
-        Ok(Self { url, failure, task })
+        Ok(Self { url, session, task })
     }
 }
 
@@ -159,14 +188,10 @@ static RECEIVER: LazyLock<reqwest::Client> =
 static PLAYER: LazyLock<reqwest::Client> =
     LazyLock::new(|| client(reqwest::redirect::Policy::limited(16)));
 
-fn lock(failure: &Mutex<Option<Failure>>) -> std::sync::MutexGuard<'_, Option<Failure>> {
-    failure.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 struct ServiceState {
     path: String,
     source: Source,
-    failure: Arc<Mutex<Option<Failure>>>,
+    session: Arc<Session>,
 }
 
 async fn serve(listener: TcpListener, receiver: IpAddr, service: Arc<ServiceState>) {
@@ -214,7 +239,7 @@ async fn serve_request(
                     headers.insert(header::RANGE, range.clone());
                 }
                 match fetch(&RECEIVER, req.method(), url, &headers).await {
-                    Ok(reply) => forward(reply, None),
+                    Ok(reply) => forward(reply, None, &service.session),
                     Err(failure) => failure.response(),
                 }
             }
@@ -225,9 +250,9 @@ async fn serve_request(
                 }
                 let reply = fetch(&PLAYER, req.method(), url, &headers).await;
                 match reply {
-                    Ok(reply) => forward(reply, Some(url)),
+                    Ok(reply) => forward(reply, Some(url), &service.session),
                     Err(failure) => {
-                        *lock(&service.failure) = Some(failure);
+                        *service.session.failure() = Some(failure);
                         failure.response()
                     }
                 }
@@ -376,7 +401,11 @@ fn direct(original: &Url) -> Response<Body> {
     response
 }
 
-fn forward((reply, first): Reply, original: Option<&Url>) -> Response<Body> {
+fn forward(
+    (reply, first): Reply,
+    original: Option<&Url>,
+    session: &Arc<Session>,
+) -> Response<Body> {
     let mut response = Response::builder().status(reply.status());
     for (name, value) in reply.headers() {
         if [
@@ -399,10 +428,16 @@ fn forward((reply, first): Reply, original: Option<&Url>) -> Response<Body> {
         && from_start
         && first.as_deref().is_some_and(playlist)
     {
+        session.bypassed.store(true, Relaxed);
         return direct(original);
     }
+    session.real_debrid.store(real_debrid(reply.url()), Relaxed);
+    let session = session.clone();
     let body = stream::iter(first.map(Ok))
         .chain(reply.bytes_stream())
+        .inspect_ok(move |data| {
+            session.received.fetch_add(data.len() as u64, Relaxed);
+        })
         .map_ok(Frame::data)
         .map_err(|_| io::Error::other("media read failed"));
     response
@@ -509,6 +544,8 @@ mod tests {
         assert_eq!(reply.headers()["Content-Range"], "bytes 4-7/8");
         assert_eq!(reply.bytes().await.unwrap(), b"DATA"[..]);
         assert_eq!(relay.failure(), None);
+        // Only the video counts, not the replies that failed.
+        assert_eq!(relay.received(), Some(4));
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 4);
         for head in seen.iter() {
@@ -743,6 +780,7 @@ mod tests {
             assert!(std::time::Instant::now() < limit, "{state:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(relay.received(), None, "the relay cannot see this traffic");
         player.shutdown();
     }
 }

@@ -353,7 +353,12 @@ impl Ui<'_> {
                     self.control("chevron-back", "Back", "exit-player")
                         .on_press(State::close_player),
                 )
-                .child(self.txt(&p.title, 1.25, 500.).grow(1.).truncate());
+                .child(
+                    self.txt(p.heading(self.m), 1.25, 500.)
+                        .key("player-title")
+                        .grow(1.)
+                        .truncate(),
+                );
             if self.m.ctx.profile.settings.show_clock_in_player {
                 header = header.child(self.txt(
                     chrono::Local::now().format("%H:%M").to_string(),

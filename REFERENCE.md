@@ -84,6 +84,7 @@ Dropping several videos into the window creates a queue. The player accepts matc
 
 | Playback information | Meaning |
 | --- | --- |
+| **Download speed** | Video data arriving from the server, averaged over the last few seconds. It names Real-Debrid if the video comes from there. It drops to zero when the buffer is full. HLS, DASH and Stremio Service streams show **Unavailable**. |
 | **OpenGL → Vulkan · DMA-BUF** | The player shares video frames with Rune on the GPU. |
 | **OpenGL · frame copy** | The GPU renders each frame and copies it to system memory. |
 | **HDR · scRGB** | The Wayland compositor accepts linear HDR frames. |

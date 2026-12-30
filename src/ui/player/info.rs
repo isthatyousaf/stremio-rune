@@ -3,7 +3,7 @@ use rune::{El, col, row};
 use rune_playback::{Renderer, TrackKind};
 
 use super::{Playing, Ui};
-use crate::State;
+use crate::{State, playback::web, ui::service::bytes};
 
 impl Ui<'_> {
     pub(super) fn video_info(&self, p: &Playing) -> El {
@@ -88,6 +88,18 @@ impl Ui<'_> {
         }
         if let Some(name) = &s.gpu {
             values.push(("GPU", name.split('/').next().unwrap_or(name).to_owned()));
+        }
+        if web(&p.url) {
+            let value = match p.download() {
+                Some((rate, real_debrid)) => {
+                    let rate =
+                        rate.map_or_else(|| "Measuring…".to_owned(), |n| format!("{}/s", bytes(n)));
+                    let source = if real_debrid { " · Real-Debrid" } else { "" };
+                    format!("{rate}{source}")
+                }
+                None => "Unavailable".to_owned(),
+            };
+            values.push(("Download speed", value));
         }
         values.extend([
             ("Audio", codec(TrackKind::Audio)),

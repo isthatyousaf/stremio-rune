@@ -168,6 +168,12 @@ def series(folder, server):
     tree = run(folder, "manual-episode", correction, 3.6)
     assert "Local series" in tree and "Second episode" in tree, "Manual episode lookup failed"
     assert ("/stream/series/rune:show:1:2.json", None) in server.hits
+    # Continue Watching only knows the show. The player still names the episode.
+    resumed = start + [tap(3.6, "exit-player"), {"t": 4.2, "open_url": "stremio:///board"},
+                       tap(5.4, "resume-0"), {**key(6.6, "i"), "shift": True}, key(8.4, "k")]
+    tree = run(folder, "episode-title", resumed, 9)
+    assert "S1E1 · First episode" in tree, "No episode name in the player"
+    assert "Download speed" in tree and re.search(r'"[0-9.]+[KMG]?B/s"', tree), "No download speed"
     drawer = start + [tap(3.1, "pause"), key(3.5, "i")]
     tree = run(folder, "episode-drawer", drawer, 4.4)
     assert "episode-drawer" in tree and "Second episode" in tree, "No season in sidebar"
